@@ -1,0 +1,5 @@
+# videos are large and can be re-rendered: keep them out of git
+*.mp4
+__pycache__/
+# Rust build output
+compositor/target/

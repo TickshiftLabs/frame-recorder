@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>frame-recorder selftest</title>
+<style>html, body { margin: 0; background: #000; } canvas { width: 100vw; display: block; }</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script type="module">
+// A deterministic test pattern rendered at 2x (3840x2160), like the animation pages:
+//  - top row: the frame number as 12 bit blocks (white = 1), so the decoded video proves no frame was dropped, doubled or reordered
+//  - a 1-px checkerboard patch that must come out mid-grey after the 2x box downscale
+//  - a moving bar and drifting gradient, so the encoder has real motion to deal with
+const Q = new URLSearchParams(location.search), FPS = +(Q.get('fps') || 60);
+const c = document.getElementById('c'); c.width = 3840; c.height = 2160;
+const gl = c.getContext('webgl2', { antialias: false });
+const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, `#version 300 es
+void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2. - 1., 0., 1.); }`));
+gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, `#version 300 es
+precision highp float;
+uniform float t; uniform int n; uniform int glitch; out vec4 o;
+void main() {
+  vec2 p = vec2(gl_FragCoord.x, 2160. - gl_FragCoord.y);                       // 4K pixels, origin top-left
+  vec3 c = vec3(.15 + .1 * sin(p.x / 400. + t), .2, .3 + .1 * cos(p.y / 300. - t * 1.3));
+  if (abs(p.x - mod(t * 900., 3840.)) < 60. && p.y > 700.) c = vec3(.9, .5, .1);
+  if (p.y >= 160. && p.y < 400. && p.x >= 160.) {
+    int b = int(floor((p.x - 160.) / 280.));
+    if (b < 12 && mod(p.x - 160., 280.) < 240.) c = vec3(((n >> (11 - b)) & 1) == 1 ? 1. : 0.);
+  }
+  if (p.x >= 160. && p.x < 960. && p.y >= 1600. && p.y < 2000.) c = vec3(mod(floor(p.x) + floor(p.y), 2.));
+  if (glitch == 1 && p.y > 600.) c = vec3(0.);                                    // a simulated dropped draw call
+  o = vec4(c, 1.);
+}`));
+gl.linkProgram(prog);
+const uT = gl.getUniformLocation(prog, 't'), uN = gl.getUniformLocation(prog, 'n'), uG = gl.getUniformLocation(prog, 'glitch'), vao = gl.createVertexArray();
+// glitch=F blanks most of frame F, but only in the main recording (not when the recorder re-records a range to repair it)
+const GLITCH = Q.has('glitch') && !Q.has('from') ? +Q.get('glitch') : -1;
+function render(t) {
+  gl.viewport(0, 0, 3840, 2160); gl.useProgram(prog); gl.bindVertexArray(vao);
+  gl.uniform1f(uT, t); gl.uniform1i(uN, Math.round(t * FPS)); gl.uniform1i(uG, Math.round(t * FPS) === GLITCH ? 1 : 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+// test switches: api=ud uses update/draw instead of render; hang=1 never starts recording (start-up timeout path);
+// cdnfail=1 imports a CDN file that does not exist first (CDN error path)
+if (Q.has('record') && !Q.has('hang')) (async () => {
+  if (Q.has('cdnfail')) await import('https://cdn.jsdelivr.net/npm/frame-recorder-selftest-missing@0.0.1/missing.js');
+  const rec = await import('/__rec/rec.js');
+  if (Q.get('api') === 'ud') { let now = 0, updates = 0; await rec.record({ canvas: c, duration: 3, update: t => { now = t; updates++; }, draw: () => render(now) }); }
+  else await rec.record({ canvas: c, render, duration: 3 });
+})();
+// step=N: draw frame 0, 1, 2 ... N-1, one per animation frame (shows whether every frame reaches the compositor)
+else if (Q.has('step')) { const N = +Q.get('step') || 600; let n = 0; (function loop() { render(n / FPS); if (++n < N) requestAnimationFrame(loop); })(); }
+else { const t0 = performance.now(); (function loop() { render((performance.now() - t0) / 1000); requestAnimationFrame(loop); })(); }
+</script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+[package]
+name = "fr-compositor"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "frame-recorder's headless Wayland compositor: takes Chrome's frames as GPU buffers, converts them to NV12 on the GPU and writes them to ffmpeg in frame order"
+
+[dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dependencies.smithay]
+version = "0.7"
+default-features = false
+features = ["wayland_frontend", "backend_egl", "backend_drm", "renderer_gl"]
+
+[profile.release]
+debug = 1

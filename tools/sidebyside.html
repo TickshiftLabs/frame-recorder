@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Side by Side</title>
+<style>
+  :root {
+    --bg: #0e1014; --panel: #161920; --raise: #1e222b; --line: #2a2f39; --text: #e8eaef; --muted: #8c93a1;
+    --accent: #6ea8ff; --accent-ink: #0b1220; --warn: #ffb454; --ok: #63d297;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { display: flex; flex-direction: column; min-height: 100%; }
+  header { display: flex; align-items: baseline; gap: 12px; padding: 14px 16px 10px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: .01em; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .zoom { margin-left: auto; }
+  .sync { font-size: 12px; font-variant-numeric: tabular-nums; padding: 3px 8px; border-radius: 999px; background: var(--raise); color: var(--muted); }
+  .sync.ok { color: var(--ok); } .sync.off { color: var(--warn); }
+
+  main { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 0 16px; min-height: 0; align-items: start; align-content: center; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .pane { display: flex; flex-direction: column; min-width: 0; background: #000; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .pane.drop { outline: 2px dashed var(--accent); outline-offset: -2px; }
+  .pane .bar { display: flex; align-items: center; gap: 8px; padding: 7px 10px; background: var(--panel); border-bottom: 1px solid var(--line); font-size: 12px; }
+  .pane .tag { font-weight: 700; color: var(--accent-ink); background: var(--accent); border-radius: 4px; padding: 0 6px; }
+  .pane .label { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pane .badge { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .pane label.load { color: var(--muted); cursor: pointer; border: 1px solid var(--line); border-radius: 6px; padding: 1px 7px; white-space: nowrap; }
+  .pane label.load:hover { color: var(--text); border-color: var(--muted); }
+  .pane input[type=file] { display: none; }
+  .pane .view { position: relative; overflow: hidden; aspect-ratio: 16 / 9; background: #000; cursor: pointer; touch-action: none; }
+  .pane .view.zoomed { cursor: grab; } .pane .view.dragging { cursor: grabbing; }
+  .pane video { display: block; width: 100%; height: 100%; transform-origin: 0 0; }
+  .pane video.pixels { image-rendering: pixelated; }
+  .pane canvas.heat { position: absolute; left: 0; top: 0; width: 100%; height: 100%; transform-origin: 0 0; filter: url(#heatmap); pointer-events: none; }
+  .pane canvas.heat[hidden] { display: none; }
+  .pane .legend { position: absolute; right: 8px; bottom: 8px; font-size: 11px; color: #fff; background: rgba(0, 0, 0, .7); border-radius: 6px; padding: 3px 8px; pointer-events: none; }
+  .pane .legend[hidden] { display: none; }
+  .pane .legend i { display: inline-block; width: 90px; height: 8px; margin: 0 6px; vertical-align: middle; border-radius: 2px;
+    background: linear-gradient(90deg, #000, #1a0099 25%, #cc1a4d 50%, #ffb300 75%, #fff); }
+  .zoom { font-size: 12px; font-variant-numeric: tabular-nums; padding: 3px 8px; border-radius: 999px; background: var(--raise); color: var(--muted); }
+
+  .controls { display: grid; gap: 10px; padding: 12px 16px 16px; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  button { font: inherit; color: var(--text); background: var(--raise); border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; cursor: pointer; min-width: 40px; }
+  button:hover { border-color: var(--muted); }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 650; min-width: 92px; }
+  .group { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .group button { border: 0; border-radius: 0; border-right: 1px solid var(--line); min-width: 52px; padding: 7px 10px; }
+  .group button:last-child { border-right: 0; }
+  .group button[aria-pressed=true] { background: var(--accent); color: var(--accent-ink); font-weight: 650; }
+  .scrub { display: flex; align-items: center; gap: 12px; }
+  input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); height: 22px; }
+  .readout { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--text); }
+  .readout .dim { color: var(--muted); }
+  .opts { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 6px; }
+  .opts select { font: inherit; color: var(--text); background: var(--raise); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; max-width: 46vw; }
+  .opts input[type=number] { width: 56px; font: inherit; color: var(--text); background: var(--raise); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
+  .spacer { flex: 1; }
+  .keys { color: var(--muted); font-size: 12px; }
+  kbd { font: 11px ui-monospace, monospace; background: var(--raise); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; color: var(--text); }
+  @media (max-width: 600px) { .readout { width: 100%; } .keys { display: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Side by Side</h1>
+  <span class="sub">Two videos, one set of controls. Drop a video on each side, or use Load. Scroll to zoom both, drag to pan.</span>
+  <span class="zoom" id="zoom" title="Both views zoom together (scroll, Z, 0)">zoom 1×</span>
+  <span class="sync" id="sync" title="Difference between the frames the two videos are showing" style="margin-left: 0">sync —</span>
+</header>
+
+<main>
+  <section class="pane" id="pa">
+    <div class="bar"><span class="tag">A</span><span class="label" id="la">—</span><label class="load">Load…<input type="file" accept="video/*" id="fa"></label><span class="badge" id="ba">frame —</span></div>
+    <div class="view" id="wa"><video id="va" muted playsinline preload="auto"></video></div>
+  </section>
+  <section class="pane" id="pb">
+    <div class="bar"><span class="tag">B</span><span class="label" id="lb">—</span><label class="load">Load…<input type="file" accept="video/*" id="fb"></label><span class="badge" id="bb">frame —</span></div>
+    <div class="view" id="wb"><video id="vb" muted playsinline preload="auto"></video><canvas class="heat" id="heat" hidden></canvas>
+      <span class="legend" id="legend" hidden>same<i></i>different</span></div>
+  </section>
+</main>
+
+<section class="controls">
+  <div class="scrub">
+    <input type="range" id="scrub" min="0" max="0" step="1" value="0" aria-label="Position (frame)">
+    <span class="readout" id="readout">frame — <span class="dim">/ —</span></span>
+  </div>
+  <div class="row">
+    <button id="back" title="Back one frame (←, Shift+← for 10)" aria-label="Back one frame">⏮ −1</button>
+    <button id="play" class="primary" title="Play / pause (Space)">▶ Play</button>
+    <button id="fwd" title="Forward one frame (→, Shift+→ for 10)" aria-label="Forward one frame">+1 ⏭</button>
+    <span class="group" id="speeds" role="group" aria-label="Playback speed"></span>
+    <label class="opts"><input type="checkbox" id="loop"> loop</label>
+    <label class="opts" title="Show on side B where A and B differ (H)"><input type="checkbox" id="heat-on"> heatmap</label>
+    <label class="opts" title="How much the difference is multiplied. At 16x, a difference of 16 levels out of 255 is white.">gain <select id="heat-gain-sel"></select></label>
+    <label class="opts">fps <input type="number" id="fps" min="1" max="240" step="1"></label>
+    <span class="spacer"></span>
+    <span class="keys"><kbd>Space</kbd> play/pause · <kbd>←</kbd><kbd>→</kbd> frame · <kbd>[</kbd><kbd>]</kbd> speed · <kbd>Home</kbd>/<kbd>End</kbd> · scroll/<kbd>Z</kbd> zoom · <kbd>0</kbd> fit · <kbd>H</kbd> heatmap</span>
+  </div>
+</section>
+
+<!-- The difference between A and B, blurred a little (single stray pixels are not what the eye sees), multiplied and coloured. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><filter id="heatmap" color-interpolation-filters="sRGB" x="0" y="0" width="100%" height="100%">
+  <feGaussianBlur stdDeviation="1.2"/>
+  <feColorMatrix id="heat-gain" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 1"/>
+  <feComponentTransfer><feFuncR type="table" tableValues="0 .1 .8 1 1"/><feFuncG type="table" tableValues="0 0 .1 .7 1"/><feFuncB type="table" tableValues="0 .6 .3 0 1"/></feComponentTransfer>
+</filter></svg>
+<script>
+'use strict';
+// A and B are kept in lockstep: A is the clock. While playing, B's speed is nudged a few percent to remove drift (and it is
+// re-seeked if it ever falls far behind); when paused or stepping, both are seeked to the middle of the same frame, so
+// each shows exactly frame n. requestVideoFrameCallback reports the frame each video is actually displaying.
+const $ = s => document.querySelector(s);
+const Q = new URLSearchParams(location.search);
+const A = $('#va'), B = $('#vb'), vids = [A, B];
+const SPEEDS = [0.1, 0.25, 0.5, 1, 2, 4];
+let fps = +(Q.get('fps') || 60), rate = 1, playing = false;
+const shown = [null, null];                       // frame number each video is presenting
+
+function load(i, url, name) {
+  const v = vids[i]; v.src = url; v.load();
+  $(i ? '#lb' : '#la').textContent = name; $(i ? '#lb' : '#la').title = url;
+}
+// ?a= ?b= (and ?la= ?lb= labels) load two videos; otherwise both sides wait for a dropped video.
+if (Q.get('a')) load(0, Q.get('a'), Q.get('la') || Q.get('a').split('/').pop());
+if (Q.get('b')) load(1, Q.get('b'), Q.get('lb') || Q.get('b').split('/').pop());
+
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const frames = () => { const d = Math.min(A.duration || 0, B.duration || 0); return isFinite(d) && d > 0 ? Math.round(d * fps) : 0; };
+const last = () => Math.max(0, frames() - 1);
+const current = () => shown[0] ?? clamp(Math.floor(A.currentTime * fps + 1e-3), 0, last());
+
+function seekFrame(n) {
+  n = clamp(Math.round(n), 0, last());
+  const t = (n + 0.5) / fps;                     // middle of the frame: never lands on a boundary
+  for (const v of vids) v.currentTime = t;
+  ui(n);
+}
+async function play() {
+  if (!frames()) return;
+  if (current() >= last()) seekFrame(0);
+  B.currentTime = A.currentTime;
+  for (const v of vids) v.playbackRate = rate;
+  playing = true; ui();
+  try { await Promise.all(vids.map(v => v.play())); } catch (e) { playing = false; ui(); }
+}
+function pause() {
+  const n = current();
+  playing = false;
+  for (const v of vids) v.pause();
+  seekFrame(n);                                  // both settle on the exact frame A was showing
+}
+const toggle = () => (playing ? pause() : play());
+function step(d) { const n = current(); if (playing) { playing = false; for (const v of vids) v.pause(); } seekFrame(n + d); }
+function setRate(r) {
+  rate = r;
+  for (const v of vids) v.playbackRate = r;
+  for (const b of $('#speeds').children) b.setAttribute('aria-pressed', String(+b.dataset.r === r));
+  ui();
+}
+
+// what each video is really displaying, frame by frame
+vids.forEach((v, i) => {
+  const cb = (now, md) => {
+    shown[i] = Math.round(md.mediaTime * fps);
+    $(i ? '#bb' : '#ba').textContent = 'frame ' + shown[i];
+    if (i === 0) { if (playing) resync(); ui(); } else syncBadge();
+    v.requestVideoFrameCallback(cb);
+  };
+  if ('requestVideoFrameCallback' in v) v.requestVideoFrameCallback(cb);
+  else v.addEventListener('timeupdate', () => { shown[i] = Math.floor(v.currentTime * fps); ui(); });
+});
+function resync() {
+  const drift = B.currentTime - A.currentTime;   // seconds; positive = B ahead
+  if (Math.abs(drift) > 0.3) { B.currentTime = A.currentTime; B.playbackRate = rate; return; }
+  B.playbackRate = rate * clamp(1 - drift * 1.5, 0.9, 1.1);
+}
+function syncBadge() {
+  const s = $('#sync');
+  if (shown[0] == null || shown[1] == null) { s.textContent = 'sync —'; s.className = 'sync'; return; }
+  const d = shown[1] - shown[0];
+  s.textContent = d === 0 ? 'in sync · same frame' : `B is ${Math.abs(d)} frame${Math.abs(d) > 1 ? 's' : ''} ${d > 0 ? 'ahead' : 'behind'}`;
+  s.className = 'sync ' + (d === 0 ? 'ok' : Math.abs(d) <= 1 && playing ? '' : 'off');
+}
+function ui(n = current()) {
+  const tot = frames(), sc = $('#scrub');
+  if (+sc.max !== last()) sc.max = last();
+  if (document.activeElement !== sc || playing) sc.value = n;
+  $('#readout').innerHTML = `frame ${n} <span class="dim">/ ${last()} · ${(n / fps).toFixed(3)} s · ${rate}×</span>`;
+  $('#play').textContent = playing ? '⏸ Pause' : '▶ Play';
+  syncBadge();
+}
+
+// Heatmap: side B shows |A - B| for the frames on screen. The canvas only composites the two videos (a page opened from
+// disk may draw a video but not read its pixels back), and the SVG filter #heatmap turns the result into colours.
+const heat = $('#heat'), hx = heat.getContext('2d'), GAINS = [4, 8, 16, 32, 64];
+let heatOn = false, gain = +(Q.get('gain') || 16);
+function setGain(g) {
+  gain = g; const k = g / 3;                         // the mean of the three colour differences, times the gain
+  $('#heat-gain').setAttribute('values', `${k} ${k} ${k} 0 0  ${k} ${k} ${k} 0 0  ${k} ${k} ${k} 0 0  0 0 0 0 1`);
+  $('#heat-gain-sel').value = g;
+}
+function drawHeat() {
+  if (!heatOn || !A.videoWidth || !B.videoWidth) return;
+  if (heat.width !== A.videoWidth || heat.height !== A.videoHeight) { heat.width = A.videoWidth; heat.height = A.videoHeight; }
+  hx.globalCompositeOperation = 'copy'; hx.drawImage(A, 0, 0, heat.width, heat.height);
+  hx.globalCompositeOperation = 'difference'; hx.drawImage(B, 0, 0, heat.width, heat.height);
+}
+function setHeat(on) {
+  heatOn = on; heat.hidden = !on; $('#legend').hidden = !on; $('#heat-on').checked = on;
+  drawHeat();
+}
+(function loop() { drawHeat(); requestAnimationFrame(loop); })();
+for (const g of GAINS) $('#heat-gain-sel').add(new Option(g + '×', g));
+$('#heat-gain-sel').onchange = e => setGain(+e.target.value);
+$('#heat-on').onchange = e => setHeat(e.target.checked);
+setGain(GAINS.includes(gain) ? gain : 16); if (Q.has('heat')) setHeat(true);
+
+// controls
+for (const r of SPEEDS) { const b = document.createElement('button'); b.dataset.r = r; b.textContent = r + '×'; b.onclick = () => setRate(r); $('#speeds').append(b); }
+$('#play').onclick = toggle; $('#back').onclick = () => step(-1); $('#fwd').onclick = () => step(1);
+// shared zoom: both views show the same region, [x, x + 1/s] x [y, y + 1/s] of the frame (fractions)
+const views = [$('#wa'), $('#wb')], Z = { s: 1, x: 0, y: 0 };
+function applyZoom() {
+  Z.s = clamp(Z.s, 1, 16); Z.x = clamp(Z.x, 0, 1 - 1 / Z.s); Z.y = clamp(Z.y, 0, 1 - 1 / Z.s);
+  for (const v of [...vids, heat]) { v.style.transform = Z.s === 1 ? '' : `scale(${Z.s}) translate(${-Z.x * 100}%, ${-Z.y * 100}%)`; v.classList.toggle('pixels', Z.s >= 2); }
+  for (const w of views) w.classList.toggle('zoomed', Z.s > 1);
+  const per = Z.s * views[0].clientWidth / (A.videoWidth || 1920);   // screen pixels per video pixel
+  $('#zoom').textContent = `zoom ${+Z.s.toFixed(2)}×` + (Z.s > 1 ? ` · 1 video pixel = ${per.toFixed(1)} px` : '');
+}
+function zoomAt(f, cx, cy) {                       // keep the frame point under (cx, cy) (fractions of the view) in place
+  const px = Z.x + cx / Z.s, py = Z.y + cy / Z.s;
+  Z.s = clamp(Z.s * f, 1, 16); Z.x = px - cx / Z.s; Z.y = py - cy / Z.s; applyZoom();
+}
+views.forEach(w => {
+  w.addEventListener('wheel', e => {
+    e.preventDefault(); const r = w.getBoundingClientRect();
+    zoomAt(Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.0015)), (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+  }, { passive: false });
+  let down = null;
+  w.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY, zx: Z.x, zy: Z.y, moved: false }; w.setPointerCapture(e.pointerId); });
+  w.addEventListener('pointermove', e => {
+    if (!down) return;
+    const dx = e.clientX - down.x, dy = e.clientY - down.y;
+    if (!down.moved && Math.hypot(dx, dy) < 5) return;
+    down.moved = true; if (Z.s === 1) return;
+    for (const v of views) v.classList.add('dragging');
+    const r = w.getBoundingClientRect(); Z.x = down.zx - dx / r.width / Z.s; Z.y = down.zy - dy / r.height / Z.s; applyZoom();
+  });
+  w.addEventListener('pointerup', () => { if (down && !down.moved) toggle(); down = null; for (const v of views) v.classList.remove('dragging'); });
+  w.addEventListener('pointercancel', () => { down = null; for (const v of views) v.classList.remove('dragging'); });
+});
+addEventListener('resize', applyZoom);
+$('#scrub').addEventListener('input', e => { if (playing) { playing = false; for (const v of vids) v.pause(); } seekFrame(+e.target.value); });
+$('#fps').value = fps; $('#fps').onchange = e => { fps = clamp(+e.target.value || 60, 1, 240); seekFrame(current()); };
+A.addEventListener('ended', () => { if ($('#loop').checked && playing) { seekFrame(0); play(); } else { playing = false; B.pause(); seekFrame(last()); } });
+let startFrame = +(Q.get('frame') || 0);          // ?frame=1500 opens on that frame (first load only)
+let pendingStart = new Set(vids);                  // seek once both videos have metadata (again after either is replaced)
+for (const v of vids) v.addEventListener('loadedmetadata', () => {
+  pendingStart.delete(v);
+  if (!pendingStart.size) { seekFrame(startFrame); startFrame = 0; }
+});
+for (const v of vids) v.addEventListener('emptied', () => pendingStart.add(v));
+addEventListener('keydown', e => {
+  if (e.target.matches('input[type=number], select')) return;
+  const k = e.key, big = e.shiftKey ? 10 : 1;
+  if (k === ' ') { e.preventDefault(); toggle(); }
+  else if (k === 'ArrowRight' || k === '.') { e.preventDefault(); step(big); }
+  else if (k === 'ArrowLeft' || k === ',') { e.preventDefault(); step(-big); }
+  else if (k === ']') setRate(SPEEDS[Math.min(SPEEDS.length - 1, SPEEDS.indexOf(rate) + 1)]);
+  else if (k === '[') setRate(SPEEDS[Math.max(0, SPEEDS.indexOf(rate) - 1)]);
+  else if (k === 'Home') { e.preventDefault(); step(-1e9); }
+  else if (k === 'End') { e.preventDefault(); step(1e9); }
+  else if (k === 'z' || k === 'Z') zoomAt(Z.s >= 8 ? 1 / Z.s : 2, 0.5, 0.5);   // 1x, 2x, 4x, 8x, back to 1x
+  else if (k === '0') { Z.s = 1; applyZoom(); }
+  else if (k === 'h' || k === 'H') setHeat(!heatOn);
+});
+
+// replace either video: file picker or drag-and-drop
+[['#fa', '#pa', 0], ['#fb', '#pb', 1]].forEach(([inp, pane, i]) => {
+  const use = f => { if (f && f.type.startsWith('video')) { pause(); load(i, URL.createObjectURL(f), f.name); } };
+  $(inp).onchange = e => use(e.target.files[0]);
+  const p = $(pane);
+  p.addEventListener('dragover', e => { e.preventDefault(); p.classList.add('drop'); });
+  p.addEventListener('dragleave', () => p.classList.remove('drop'));
+  p.addEventListener('drop', e => { e.preventDefault(); p.classList.remove('drop'); use(e.dataTransfer.files[0]); });
+});
+setRate(1);
+window.sbs = { setHeat, setGain, seekFrame, step, play, pause, setRate, shown, frames, current, Z, applyZoom, zoomAt };   // for scripted checks
+</script>
+</body>
+</html>
