@@ -33,8 +33,6 @@ recorder.py ── starts ──▶ ffmpeg (NVENC) ◀── NV12, in frame orde
 * **Rust** (cargo) to build the compositor, plus `pkg-config` and libxkbcommon with its development files. The GPU's
   EGL/GLES driver is loaded at run time.
 * **Python 3** with **numpy**.
-* **KDE's `kwin_wayland`** and `dbus-run-session`, for re-recording flagged frames (see
-  [Checking frames](#checking-frames)) and for the older page backend.
 * Optional: `nvidia-smi` (GPU memory watchdog and GPU figures in progress lines), and ffmpeg with libvmaf for
   `tools/shrink.py`.
 
@@ -73,10 +71,11 @@ if (new URLSearchParams(location.search).has('record'))
   }));
 ```
 
-* **`update` + `draw`** is the safe form: when a frame is drawn more than once (re-recording a flagged frame renders
-  each frame twice), the scene still advances only once. Use it whenever advancing changes state: particles, birds
-  stepped by `dt`, fixed-step simulations.
-* **`render(t, i)`** is the short form for scenes that are pure functions of `t`. It is called on every pass.
+* **`update` + `draw`** is the form for scenes with state: particles, birds stepped by `dt`, fixed-step simulations.
+  `update` is called once per frame, in order. A recording that starts after frame 0 (a re-recorded stretch, a
+  `--parallel` slice) first replays `update` for every earlier frame without drawing, so the scene arrives in the same
+  state. Pass `pure: true` to skip that replay when the state depends on `t` alone.
+* **`render(t, i)`** is the short form for scenes that are pure functions of `t`.
 * Either way, the last draw must happen synchronously right before the call returns or resolves. WebGL canvases are
   cleared once the browser composites.
 * **Only the canvas is recorded**, pinned to the top-left 1920×1080; the rest of the page is hidden. The page should size
@@ -130,18 +129,20 @@ Each frame is rendered once while recording. Then, by default (`--check after`):
 1. The compositor has already made a 160×90 thumbnail of every frame it handed to the encoder, and flags **one-frame
    flickers**: a frame unlike both neighbours while the neighbours agree, the signature of a dropped draw call. It
    checks what was drawn, before encoding, without decoding the file (0.35–0.47 ms per frame, alongside the encoder).
-2. For each flagged or missing frame, only the keyframe-aligned stretch around it (about a second) is re-recorded, this
-   time drawing every frame twice and re-drawing until two passes agree. It is spliced in with stream copies, and the
-   file is scanned again.
-3. A frame still flagged after that is part of the animation, not a glitch, and is reported as such.
+2. For each flagged or missing frame, only the keyframe-aligned stretch around it (about a second) is recorded again,
+   the same way, and spliced in with stream copies: the join reads the original file between exact keyframe
+   timestamps, and every frame's time is checked afterwards. The file is then scanned again.
+3. A frame still flagged after that is part of the animation, not a glitch (the re-recording drew the same picture),
+   and is reported as such.
 
 * `--check file` scans the finished file instead (decoding it: about 3 s for a 50-second video).
 * `--check none` skips the check; add `--scan` to only report flickers.
 * `selftest --glitch 150` blanks frame 150 to test this: the check finds exactly that frame, re-records frames 120–179,
   and the result passes the frame-order test.
-
-The re-recording uses the older page backend (rec.js copies each frame out of the page itself), because only it can
-render every frame twice. That is why `kwin_wayland` is a requirement.
+* **Measured** on seven pages (WebGL2, Canvas 2D and five three.js scenes, two of them stateful), each with frame 1530
+  of 1,800 dropped to force a repair: the re-recorded second matched a clean recording at 45–62 dB PSNR on average
+  (the same as the earlier repair method, which drew every frame twice, to within 0.2 dB), every frame kept its time,
+  and a repair took 8–13 s, mostly replaying the scene up to the stretch and scanning the file again.
 
 ## Progress and status
 
@@ -199,7 +200,7 @@ Measured with an RTX 5070 Ti, 3,000 frames at 1080p60, `--fast`, AV1 with no cei
 * **Presets.** p4 (the default) encodes about 1.7× faster than p7 for 0.03–0.10 dB less PSNR at the same file size.
 * **Fixed cost per recording:** about 1.1 s (Chrome start-up 0.3 s, the page until its first frame about 0.5 s).
 * **`--parallel N`** records with N browsers, each a slice of the timeline, and joins them without re-encoding. With
-  the native backend it did not help on the machine above (11.9 s with 1 browser, 11.6 s with 3), because one
+  the compositor it did not help on the machine above (11.9 s with 1 browser, 11.6 s with 3), because one
   recording already keeps the encoder or the GPU busy.
 
 ## Smaller files
@@ -285,15 +286,15 @@ linear), so a fix has to decode sRGB itself or copy on the GPU into the sRGB tex
 ## For developers
 
 * `recorder.py selftest` is the end-to-end test: `--fast`, `--glitch F` (a flicker to repair), `--api ud` (the
-  update + draw form), `--parallel N`, `--backend page`.
+  update + draw form), `--parallel N`.
 * `FRAME_RECORDER_COMPOSITOR_ARGS="--debug-drop 100"` makes the compositor throw away frame 100, to test the
   missing-frame path; `--no-scan` turns its flicker scan off. `fr-compositor --help` lists its options.
 * `FRAME_RECORDER_ENCODER_ARGS` appends arguments to the ffmpeg command line.
 * `--debug-sink null` records with nothing written, which shows the speed of everything but the encoder.
-* **The page backend** (`--backend page`) is the recorder's first design: rec.js copies each frame out of the page
-  (WebGL2 readback, NV12 on the GPU, a Web Worker sending it over HTTP) into Chrome on a private `kwin_wayland
-  --virtual` display. It is about half as fast as the native backend and is kept for `--verify` (draw every frame
-  twice), `--visible` (show the window) and the re-recording of flagged frames.
+* **History.** The recorder's first design copied each frame out of the page (WebGL2 readback, NV12 on the GPU, a Web
+  Worker sending it over HTTP) from Chrome on a private `kwin_wayland --virtual` display, and could draw every frame
+  twice and compare. The compositor replaced it: about twice as fast, at a quarter of Chrome's CPU per frame, and the
+  render-twice check never found a dropped draw call on a real GPU-backed window in over 50,000 frames.
 
 ## Ruled out
 

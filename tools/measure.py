@@ -19,7 +19,7 @@ scan and any repair). Each run is saved as DIR/LABEL/<time>.json, with every sam
 What is measured:
   machine CPU    busy share of all threads, from /proc/stat
   CPU by process CPU seconds of the command's process tree, by kind (Chrome renderer / GPU process / browser, ffmpeg,
-                 fr-compositor, kwin, recorder.py), from /proc; processes shorter-lived than the interval can be missed
+                 fr-compositor, recorder.py), from /proc; processes shorter-lived than the interval can be missed
   GPU            load, NVENC and decoder load, memory, power and temperature of the whole card, from nvidia-smi
 """
 import json, os, re, subprocess, sys, threading, time
@@ -30,7 +30,7 @@ HZ, NCPU = os.sysconf('SC_CLK_TCK'), os.cpu_count()
 NOISE = 5                                            # percent: smaller differences between two runs are not called better or worse
 GPU_FIELDS = ('utilization.gpu', 'utilization.encoder', 'utilization.decoder', 'memory.used', 'power.draw', 'temperature.gpu')
 KINDS = (('--type=renderer', 'chrome renderer'), ('--type=gpu-process', 'chrome gpu-process'), ('--type=utility', 'chrome utility'),
-         ('--type=zygote', 'chrome zygote'), ('fr-compositor', 'fr-compositor'), ('kwin_wayland', 'kwin'), ('recorder.py', 'recorder.py'))
+         ('--type=zygote', 'chrome zygote'), ('fr-compositor', 'fr-compositor'), ('recorder.py', 'recorder.py'))
 
 
 def kind_of(args):
