@@ -45,7 +45,7 @@ recorder.py ── starts ──▶ ffmpeg (NVENC) ◀── NV12, in frame orde
 ## Install
 
 ```sh
-git clone https://github.com/samizak/frame-recorder
+git clone https://github.com/TickshiftLabs/frame-recorder
 cd frame-recorder/compositor && cargo build --release && cd ..
 ./recorder.py selftest        # records a test pattern and proves every frame arrived, once, in order
 ```
