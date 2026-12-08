@@ -185,7 +185,7 @@ class Repair(unittest.TestCase):
         for argv in (['record', 'page.html', '-o', 'a.mp4', '--fps', '30', '--size', '1280x720', '--cq', '22', '--t0', '1.5',
                       '--chrome-flag=--enable-features=X', '--page-console', '--query', 'seed=3'],
                      ['record', 'page.html', '--fast', '--secs', '4', '--codec', 'hevc', '--no-cdn-cache'],
-                     ['record', 'page.html', '--gentle', '0.5', '--scale', 'nearest', '--root', '.']):
+                     ['record', 'page.html', '--gentle', '0.5', '--scale', 'nearest', '--root', '.', '--node', '/dev/dri/renderD129']):
             a = p.parse_args(argv)
             child = p.parse_args(recorder.child_args(a, 'page.html', 'fix.mp4', 'repair 0-59', ['--frames', '0:60'])[2:])
             own = {'output': 'fix.mp4', 'name': 'repair 0-59', 'frames': '0:60', 'milestone': 0, 'progress_every': 0, 'check': 'none'}

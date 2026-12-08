@@ -293,9 +293,9 @@ impl App {
                 None,
             ),
         };
-        if !self.buffers.contains_key(&id) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.buffers.entry(id) {
             Line::Info(format!("BUFFER #{id} {desc} on {} surface {}", if is_main { "main" } else { "other" }, surface.id().protocol_id())).print();
-            self.buffers.insert(id, desc.clone());
+            slot.insert(desc.clone());
         }
         if !is_main {
             self.other_buffers += 1;
@@ -585,6 +585,7 @@ fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
         .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr())) // no colour codes in recorder.py's messages
         .init();
     let args = parse_args();
     if let Some((w, h)) = args.scan_luma {
@@ -718,7 +719,7 @@ fn main() {
             .insert_source(Timer::from_duration(Duration::from_millis(1)), move |_, _, app| {
                 let Some(cap) = app.capture.as_mut() else { return TimeoutAction::Drop };
                 cap.poll(&mut app.renderer);
-                let written = cap.written.load(std::sync::atomic::Ordering::Relaxed);
+                let written = cap.written();
                 if written != last_written && last_report.elapsed() >= Duration::from_millis(250) {
                     Line::Progress { written, accepted: cap.stats.accepted }.print();
                     last_report = Instant::now();
@@ -726,15 +727,16 @@ fn main() {
                 }
                 // frames keep coming but none carries a readable number: the strip below the picture is moved or covered
                 if cap.stats.accepted == 0 && cap.stats.no_code >= NO_NUMBER_LIMIT {
-                    cap.failed.lock().unwrap().get_or_insert_with(|| {
-                        format!("{} frames arrived and none carries a frame number: the frame-number strip below the picture \
-                                 is not visible (does the page's CSS move or cover it?)", cap.stats.no_code)
+                    let n = cap.stats.no_code;
+                    cap.fail(|| {
+                        format!("{n} frames arrived and none carries a frame number: the frame-number strip below the picture \
+                                 is not visible (does the page's CSS move or cover it?)")
                     });
                 }
-                if let Some(e) = cap.failed.lock().unwrap().clone() {
+                if let Some(e) = cap.failure() {
                     app.finished = Some(format!("FAILED {e}"));
                     app.signal.stop();
-                } else if cap.complete.load(std::sync::atomic::Ordering::Relaxed) {
+                } else if cap.complete() {
                     app.finished = Some("DONE".into());
                     app.signal.stop();
                 }
@@ -798,7 +800,7 @@ fn main() {
         let report = cap.finish(&mut app.renderer);
         let st = &cap.stats;
         let ended = app.finished.clone().unwrap_or_else(|| "STOPPED".into());
-        let complete = cap.complete.load(std::sync::atomic::Ordering::Relaxed);
+        let complete = cap.complete();
         let secs = app.rec_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
         let ru = unsafe {
             let mut ru: Rusage = std::mem::zeroed();

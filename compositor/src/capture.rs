@@ -69,6 +69,20 @@ struct Slot {
     queued: Instant,
 }
 
+/// What the writer thread reports while it runs, for the compositor's loop.
+#[derive(Default)]
+struct Shared {
+    written: AtomicU64,
+    complete: AtomicBool,
+    failed: Mutex<Option<String>>,
+}
+
+impl Shared {
+    fn fail(&self, why: impl FnOnce() -> String) {
+        self.failed.lock().unwrap().get_or_insert_with(why);
+    }
+}
+
 enum Msg {
     Range(u32, u32),
     Frame(u32, Vec<u8>),
@@ -117,9 +131,7 @@ pub struct Capture {
     tx: mpsc::SyncSender<Msg>,
     pool: mpsc::Receiver<Vec<u8>>,
     writer: Option<JoinHandle<WriterReport>>,
-    pub written: Arc<AtomicU64>,
-    pub complete: Arc<AtomicBool>,
-    pub failed: Arc<Mutex<Option<String>>>,
+    shared: Arc<Shared>,
     pub stats: Stats,
     /// testing: throw this frame away as if Chrome had never delivered it
     pub debug_drop: Option<u32>,
@@ -208,13 +220,11 @@ impl Capture {
 
         let (tx, rx) = mpsc::sync_channel::<Msg>(8);
         let (pool_tx, pool) = mpsc::channel::<Vec<u8>>();
-        let written = Arc::new(AtomicU64::new(0));
-        let complete = Arc::new(AtomicBool::new(false));
-        let failed = Arc::new(Mutex::new(None));
-        let (wr, cp, fl) = (written.clone(), complete.clone(), failed.clone());
+        let shared = Arc::new(Shared::default());
+        let for_writer = shared.clone();
         // Safety: the fd was handed to us for this purpose and nothing else uses it
         let file = unsafe { File::from_raw_fd(fd) };
-        let writer = std::thread::spawn(move || write_frames(file, w as usize, h as usize, scan, rx, pool_tx, wr, cp, fl));
+        let writer = std::thread::spawn(move || write_frames(file, w as usize, h as usize, scan, rx, pool_tx, for_writer));
         Ok(Capture {
             w,
             h,
@@ -230,9 +240,7 @@ impl Capture {
             tx,
             pool,
             writer: Some(writer),
-            written,
-            complete,
-            failed,
+            shared,
             stats: Stats::default(),
             debug_drop: None,
         })
@@ -245,6 +253,26 @@ impl Capture {
 
     pub fn in_flight(&self) -> usize {
         self.order.len()
+    }
+
+    /// Frames written to the video so far.
+    pub fn written(&self) -> u64 {
+        self.shared.written.load(Ordering::Relaxed)
+    }
+
+    /// Every frame of the range has been written.
+    pub fn complete(&self) -> bool {
+        self.shared.complete.load(Ordering::Relaxed)
+    }
+
+    /// Why recording failed, if it did (the first reason given).
+    pub fn failure(&self) -> Option<String> {
+        self.shared.failed.lock().unwrap().clone()
+    }
+
+    /// Fail the recording, unless it already has.
+    pub fn fail(&self, why: impl FnOnce() -> String) {
+        self.shared.fail(why);
     }
 
     /// Queue the conversion of one committed frame. Waits for the oldest slot if all are busy (back-pressure on Chrome).
@@ -315,7 +343,7 @@ impl Capture {
             .unwrap_or(false);
         if !done {
             if block {
-                *self.failed.lock().unwrap() = Some("GPU fence did not signal within 2 s".into());
+                self.shared.fail(|| "GPU fence did not signal within 2 s".into());
             }
             return false;
         }
@@ -390,9 +418,7 @@ fn write_frames(
     do_scan: bool,
     rx: mpsc::Receiver<Msg>,
     pool: mpsc::Sender<Vec<u8>>,
-    written: Arc<AtomicU64>,
-    complete: Arc<AtomicBool>,
-    failed: Arc<Mutex<Option<String>>>,
+    shared: Arc<Shared>,
 ) -> WriterReport {
     let mut r = WriterReport::default();
     let mut order = Order::new(REORDER_LIMIT);
@@ -410,13 +436,14 @@ fn write_frames(
         }
         let t = Instant::now();
         if let Err(e) = out.write_all(data) {
-            r.error = Some(format!("writing to the encoder: {e}"));
-            *failed.lock().unwrap() = r.error.clone();
+            let why = format!("writing to the encoder: {e}");
+            shared.fail(|| why.clone());
+            r.error = Some(why);
             return false;
         }
         write_time += t.elapsed();
         r.written += 1;
-        written.store(r.written, Ordering::Relaxed);
+        shared.written.store(r.written, Ordering::Relaxed);
         true
     };
     loop {
@@ -445,7 +472,7 @@ fn write_frames(
             }
         }
         if order.complete() && r.error.is_none() {
-            complete.store(true, Ordering::Relaxed);
+            shared.complete.store(true, Ordering::Relaxed);
         }
         if finishing || r.error.is_some() {
             break;

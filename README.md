@@ -27,7 +27,8 @@ recorder.py ── starts ──▶ ffmpeg (NVENC) ◀── NV12, in frame orde
 ## Requirements
 
 * **Linux** and an **NVIDIA GPU** with NVENC. AV1 encoding needs an RTX 40-series card or newer; on older cards use
-  `--codec hevc` or `--codec h264`.
+  `--codec hevc` or `--codec h264`. Chrome draws on the NVIDIA GPU too, also on a machine with another; `--node
+  /dev/dri/renderDN` picks a different one (NVENC still encodes on the NVIDIA GPU).
 * **Google Chrome** (`google-chrome-stable`; another Chromium build with `--browser`).
 * **ffmpeg** built with NVENC (`av1_nvenc`, `hevc_nvenc`, `h264_nvenc`), and ffprobe.
 * **Rust** (cargo) to build the compositor, plus `pkg-config` and libxkbcommon with its development files. The GPU's

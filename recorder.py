@@ -44,7 +44,7 @@ def bar(frac, width=20):
 # ───────────────────────────── live progress ─────────────────────────────
 class Progress:
     """Live progress for one recording, in three forms:
-      - a JSON status file in STATUS_DIR, rewritten about twice a second (read by `recorder.py status`, and by a dashboard later)
+      - a JSON status file in STATUS_DIR, rewritten about twice a second (read by `recorder.py status`)
       - a progress line every --progress-every seconds
       - a 'MILESTONE n%' line each time another --milestone percent of the frames is done (easy to watch for from outside)"""
 
@@ -320,16 +320,25 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 CDN_PATTERNS = ['https://cdn.jsdelivr.net/*', 'https://unpkg.com/*', 'https://cdnjs.cloudflare.com/*', 'https://esm.sh/*', 'https://cdn.skypack.dev/*']
 
 
+def nvidia_node():
+    """The NVIDIA GPU's render node (/dev/dri/renderD*), or None."""
+    for d in sorted(os.listdir('/sys/class/drm')) if os.path.isdir('/sys/class/drm') else []:
+        if d.startswith('renderD') and os.path.basename(os.path.realpath(f'/sys/class/drm/{d}/device/driver')) == 'nvidia':
+            return '/dev/dri/' + d
+    return None
+
+
 class NativeDisplay:
     """frame-recorder's own headless compositor (compositor/): Chrome shows its frames to it as GPU buffers,
     and it converts them to NV12 on the GPU and writes them straight into ffmpeg, in frame order. Nothing is on screen."""
 
-    def __init__(self, name, w, h, video_fd, on_line):
+    def __init__(self, name, w, h, video_fd, on_line, node=None):
         if not os.access(COMPOSITOR, os.X_OK):
             raise RuntimeError(f'{COMPOSITOR} is missing: run "cargo build --release" in {os.path.dirname(os.path.dirname(os.path.dirname(COMPOSITOR)))}')
         self.name, self.lines, self.ready, self.muted = name, [], threading.Event(), False
         extra = os.environ.get('FRAME_RECORDER_COMPOSITOR_ARGS', '').split()   # testing, e.g. "--debug-drop 100"
-        self.proc = subprocess.Popen([COMPOSITOR, '--socket', name, '--video', f'{w}x{h}', '--video-fd', str(video_fd), '--control', *extra],
+        node = ['--node', node] if node else []
+        self.proc = subprocess.Popen([COMPOSITOR, '--socket', name, '--video', f'{w}x{h}', '--video-fd', str(video_fd), '--control', *node, *extra],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
                                      pass_fds=(video_fd,), start_new_session=True)
         threading.Thread(target=self._read, args=(on_line,), daemon=True).start()
@@ -681,6 +690,7 @@ class Recording:
         if self.rel.startswith('..'): sys.exit('the page must be inside --root')
         self.out = os.path.abspath(a.output or os.path.splitext(os.path.basename(self.page))[0] + '.mp4')
         self.q, self.expect = page_query(a)          # expect: the (width, height, fps) ffmpeg and the compositor are set up for
+        a.node = a.node or nvidia_node()              # None: the compositor's default
         import resource
         self.host_cpu0 = resource.getrusage(resource.RUSAGE_SELF)
         self.S = Session(self.expect)
@@ -715,11 +725,11 @@ class Recording:
         name = f'frame-recorder-{os.getpid()}' + (f'-{vw}x{vh}' if self.display else '')
         if self.enc.null:                             # profiling: the compositor's frames go nowhere, so the encoder can't hold anything back
             sink = os.open(os.devnull, os.O_WRONLY)
-            self.display = NativeDisplay(name, vw, vh, sink, self.S.compositor_line)
+            self.display = NativeDisplay(name, vw, vh, sink, self.S.compositor_line, a.node)
             os.close(sink)
         else:
             self.enc.start(vw, vh)
-            self.display = NativeDisplay(name, vw, vh, self.enc.proc.stdin.fileno(), self.S.compositor_line)
+            self.display = NativeDisplay(name, vw, vh, self.enc.proc.stdin.fileno(), self.S.compositor_line, a.node)
             self.enc.proc.stdin.close()               # the compositor holds the pipe now; ffmpeg sees the end when it exits
         self.S.native = self.display
 
@@ -920,7 +930,7 @@ def child_args(a, page, out, name, extra):
     args = [sys.executable, os.path.abspath(__file__), 'record', page, '-o', out, '--name', name, '--milestone', '0', '--progress-every', '0', '--check', 'none']
     for opt, val in (('--root', a.root), ('--fps', a.fps), ('--secs', a.secs), ('--t0', a.t0), ('--size', a.size), ('--codec', a.codec),
                      ('--cq', a.cq), ('--preset', a.preset), ('--maxrate', a.maxrate), ('--query', a.query), ('--gpu-mem-limit', a.gpu_mem_limit), ('--timeout', a.timeout), ('--stall', a.stall),
-                     ('--browser', a.browser), ('--scale', a.scale),
+                     ('--browser', a.browser), ('--node', a.node), ('--scale', a.scale),
                      ('--start-timeout', a.start_timeout), ('--start-retries', a.start_retries), ('--cdn-cache', a.cdn_cache), ('--status-dir', a.status_dir)):
         if val is not None and val != '': args += [opt, f'{val:g}' if isinstance(val, float) else str(val)]
     args += ['--fast'] if a.fast else ['--gentle', f'{a.gentle:g}'] if a.gentle is not None else []
@@ -1275,11 +1285,13 @@ def build_parser():
     r.add_argument('--stall', type=float, default=120, help='give up if no frame arrives for this long (default 120 s)')
     r.add_argument('--port', type=int, default=0, help='HTTP port (default: any free port)')
     r.add_argument('--browser', default='google-chrome-stable', help='the Chrome binary (default google-chrome-stable)')
+    r.add_argument('--node', metavar='PATH', help='the GPU Chrome draws on and the compositor converts on, as its render node '
+                   '(default: the NVIDIA GPU\'s, where NVENC encodes; e.g. /dev/dri/renderD128)')
     r.add_argument('--chrome-flag', action='append', help='extra browser flag (repeatable)')
     r.add_argument('--scan', action='store_true', help='with --check none: only report one-frame flickers, without repairing them')
     r.add_argument('--milestone', type=float, default=10, metavar='PCT', help="print a 'MILESTONE n%%' line every PCT percent (default 10, 0 = off)")
     r.add_argument('--progress-every', type=float, default=5, metavar='SECS', help='print a progress line this often (default 5, 0 = off)')
-    r.add_argument('--name', help='name shown in status/dashboards (default: the page name)')
+    r.add_argument('--name', help='name shown by `recorder.py status` (default: the page name)')
     r.add_argument('--status-dir', default=STATUS_DIR, help=f'where live status files go (default {STATUS_DIR})')
     r.add_argument('--scale', choices=['box', 'nearest'], help="downscaling: 'box' averages (default), 'nearest' keeps hard pixels (pixel art)")
     r.add_argument('--start-timeout', type=float, default=60, help='the page must start recording within this many seconds (default 60)')
