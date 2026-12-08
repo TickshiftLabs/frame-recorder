@@ -84,7 +84,7 @@ pub struct WriterReport {
     pub outside: u64,
     pub error: Option<String>,
     pub write_ms: f64,
-    /// the flicker scan (see Scan): frames looked at, positions flagged (0 = the first frame written), time spent
+    /// the flicker scan (flicker.rs): frames looked at, positions flagged (0 = the first frame written), time spent
     pub scanned: u64,
     pub flickers: Vec<u32>,
     pub scan_ms: f64,
@@ -412,10 +412,15 @@ fn write_frames(
     let mut buf: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     let mut last: Option<Vec<u8>> = None;
     let mut write_time = Duration::ZERO;
-    let mut scan = Scan::new(w, h);
+    let mut scan = crate::flicker::Scan::new(w, h); // on the frames as they are written, so the video needn't be decoded for it
     let mut put = |data: &[u8], r: &mut WriterReport| -> bool {
         if do_scan {
-            scan.push(&data[..w * h], r);
+            let t = Instant::now();
+            if let Some(f) = scan.push(&data[..w * h]) {
+                r.flickers.push(f as u32);
+            }
+            r.scanned = scan.scanned();
+            r.scan_ms += t.elapsed().as_secs_f64() * 1e3;
         }
         let t = Instant::now();
         if let Err(e) = out.write_all(data) {
@@ -501,66 +506,5 @@ fn write_frames(
     }
     r.write_ms = write_time.as_secs_f64() * 1e3;
     r
-}
-
-/// The flicker scan, done on the frames as they are written (so the finished video needn't be decoded for it).
-/// A one-frame flicker is a frame unlike both neighbours while the neighbours agree with each other: the mark of a
-/// dropped draw call. Same test as recorder.py's scan_frames: on thumbnails of about 160 x 90 luma values (each the
-/// mean of a block of the picture), with d = mean absolute difference, frame i is flagged when
-/// min(d(i-1, i), d(i, i+1)) > 3 d(i-1, i+1) + 1.5.
-struct Scan {
-    w: usize,
-    tw: usize,
-    th: usize,
-    bx: usize,
-    by: usize,
-    /// every `step`-th row of a block is read: all 12 at 1080p, 12 of 24 at 4K (reading the frame is what costs time)
-    step: usize,
-    /// column sums of the rows of one block; u16 holds 257 rows of 255, and adds up 16 or 32 pixels per instruction
-    cols: Vec<u16>,
-    /// the two frames before the current one, oldest first, and the difference between them
-    a: Vec<u8>,
-    b: Vec<u8>,
-    d_ab: f64,
-}
-
-impl Scan {
-    fn new(w: usize, h: usize) -> Scan {
-        let (bx, by) = ((w / 160).max(1), (h / 90).clamp(1, 257));
-        let (tw, th) = (w / bx, (h / by).min(90 * 4));
-        Scan { w, tw, th, bx, by, step: (by / 12).max(1), cols: vec![0; tw * bx], a: Vec::new(), b: Vec::new(), d_ab: 0.0 }
-    }
-
-    fn diff(x: &[u8], y: &[u8]) -> f64 {
-        let s: u64 = x.iter().zip(y).map(|(&p, &q)| p.abs_diff(q) as u64).sum();
-        s as f64 / x.len() as f64
-    }
-
-    fn push(&mut self, luma: &[u8], r: &mut WriterReport) {
-        let t0 = Instant::now();
-        let area = (self.bx * self.by.div_ceil(self.step)) as u32;
-        let mut cur = vec![0u8; self.tw * self.th];
-        for ty in 0..self.th {
-            self.cols.fill(0);
-            for y in (ty * self.by..(ty + 1) * self.by).step_by(self.step) {
-                let row = &luma[y * self.w..y * self.w + self.cols.len()];
-                for (c, &p) in self.cols.iter_mut().zip(row) {
-                    *c += p as u16;
-                }
-            }
-            for (o, block) in cur[ty * self.tw..(ty + 1) * self.tw].iter_mut().zip(self.cols.chunks_exact(self.bx)) {
-                *o = ((block.iter().map(|&c| c as u32).sum::<u32>() + area / 2) / area) as u8;
-            }
-        }
-        let n = r.scanned; // the position of `cur`; `b` is frame n - 1
-        let d_bc = if n >= 1 { Scan::diff(&self.b, &cur) } else { 0.0 };
-        if n >= 2 && self.d_ab.min(d_bc) > 3.0 * Scan::diff(&self.a, &cur) + 1.5 {
-            r.flickers.push(n as u32 - 1);
-        }
-        self.a = std::mem::replace(&mut self.b, cur);
-        self.d_ab = d_bc;
-        r.scanned += 1;
-        r.scan_ms += t0.elapsed().as_secs_f64() * 1e3;
-    }
 }
 

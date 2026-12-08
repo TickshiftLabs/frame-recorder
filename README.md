@@ -32,7 +32,7 @@ recorder.py ── starts ──▶ ffmpeg (NVENC) ◀── NV12, in frame orde
 * **ffmpeg** built with NVENC (`av1_nvenc`, `hevc_nvenc`, `h264_nvenc`), and ffprobe.
 * **Rust** (cargo) to build the compositor, plus `pkg-config` and libxkbcommon with its development files. The GPU's
   EGL/GLES driver is loaded at run time.
-* **Python 3** with **numpy**.
+* **Python 3** (and **numpy** for `selftest`).
 * Optional: `nvidia-smi` (GPU memory watchdog and GPU figures in progress lines), and ffmpeg with libvmaf for
   `tools/shrink.py`.
 
@@ -134,18 +134,22 @@ Each frame is rendered once while recording. Then, by default (`--check after`):
    checks what was drawn, before encoding, without decoding the file (0.35–0.47 ms per frame, alongside the encoder).
 2. For each flagged or missing frame, only the keyframe-aligned stretch around it (about a second) is recorded again,
    the same way, and spliced in with stream copies: the join reads the original file between exact keyframe
-   timestamps, and every frame's time is checked afterwards. The file is then scanned again.
+   timestamps, and every frame's time is checked afterwards. Then the re-recorded stretch and the frame on either side
+   of it are scanned again; nothing else in the file is decoded.
 3. A frame still flagged after that is part of the animation, not a glitch (the re-recording drew the same picture),
    and is reported as such.
 
-* `--check file` scans the finished file instead (decoding it: about 3 s for a 50-second video).
+* `--check file` scans the finished file instead, decoding it frame by frame (on the GPU with NVDEC where ffmpeg can,
+  else on the CPU): 2.4–3.3 s for 30 s of 1080p. `recorder.py scan` does the same for any video.
 * `--check none` skips the check; add `--scan` to only report flickers.
+* There is one definition of a flicker, in `compositor/src/flicker.rs`: the compositor applies it to the frames it
+  records, and file scans stream a video's decoded luma through the same code (`fr-compositor --scan-luma`).
 * `selftest --glitch 150` blanks frame 150 to test this: the check finds exactly that frame, re-records frames 120–179,
   and the result passes the frame-order test.
 * **Measured** on seven pages (WebGL2, Canvas 2D and five three.js scenes, two of them stateful), each with frame 1530
   of 1,800 dropped to force a repair: the re-recorded second matched a clean recording at 45–62 dB PSNR on average
   (the same as the earlier repair method, which drew every frame twice, to within 0.2 dB), every frame kept its time,
-  and a repair took 8–13 s, mostly replaying the scene up to the stretch and scanning the file again.
+  and a repair took 1.9–3.7 s.
 
 ## Progress and status
 
@@ -287,6 +291,7 @@ linear), so a fix has to decode sRGB itself or copy on the GPU into the sRGB tex
 
 ## For developers
 
+* `cargo test --release` in `compositor/` tests the flicker rule; it needs no GPU.
 * `recorder.py selftest` is the end-to-end test: `--fast`, `--glitch F` (a flicker to repair), `--api ud` (the
   update + draw form).
 * `FRAME_RECORDER_COMPOSITOR_ARGS="--debug-drop 100"` makes the compositor throw away frame 100, to test the

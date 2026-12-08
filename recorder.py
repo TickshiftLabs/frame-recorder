@@ -827,7 +827,7 @@ def cmd_record(a):
         try: chk = check_and_repair(a, page, out, force=missing, scan_too=a.check != 'none', prescan=prescan); flick = chk['remaining']; ok = chk['ok']
         except KeyboardInterrupt: S.fail('interrupted during the check'); ok = False
     elif ok and a.scan:
-        flick = scan([out])
+        found = scan([out])[0]; flick = len(found) if found is not None else None
     if not ok and rc not in (0, None):
         say(f'ffmpeg exited with {rc}')
     result = {'frames': written, 'total': S.total, 'wall_s': round(wall, 1), 'fps': round(written / max(wall, 1e-6), 2), 'mb': round(size, 1),
@@ -938,24 +938,55 @@ def cmd_status(a):
         return 0
 
 
-def scan_frames(f):
-    """One-frame flickers: frames that differ from both neighbours while the neighbours agree with each other (the mark
-    of a dropped draw call: something vanishes for exactly one frame). Returns (frames in the video, flagged indices)."""
-    import numpy as np
-    W, H = 160, 90
-    raw = subprocess.run(['ffmpeg', '-loglevel', 'error', '-i', f, '-vf', f'scale={W}:{H}', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], capture_output=True).stdout
-    v = np.frombuffer(raw, np.uint8).reshape(-1, H, W).astype(np.float32)
-    d = lambda a, b: float(np.abs(a - b).mean())
-    return len(v), [i for i in range(1, len(v) - 1) if min(d(v[i - 1], v[i]), d(v[i], v[i + 1])) > 3 * d(v[i - 1], v[i + 1]) + 1.5]
+def video_info(f):
+    """(width, height, frames per second) of a video."""
+    out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height,r_frame_rate', '-of', 'csv=p=0', f],
+                         capture_output=True, text=True).stdout.strip()
+    try:
+        w, h, rate = out.split(',')
+        num, _, den = rate.partition('/')
+        return int(w), int(h), float(num) / float(den or 1)
+    except ValueError:
+        raise RuntimeError(f'{f}: not a video ({out or "ffprobe found no video stream"})')
+
+
+def scan_frames(f, start=None, count=None):
+    """One-frame flickers in a video, by the same test as while recording (compositor/src/flicker.rs): the video's luma
+    is decoded frame by frame and streamed through `fr-compositor --scan-luma`, so memory stays flat however long it is.
+    Returns (frames scanned, flagged frames). With start (a keyframe's time, as ffprobe prints it) and count, only those
+    frames are scanned, and the flagged ones are counted from there."""
+    if not os.access(COMPOSITOR, os.X_OK):
+        raise RuntimeError(f'{COMPOSITOR} is missing: run "cargo build --release" in {os.path.dirname(os.path.dirname(os.path.dirname(COMPOSITOR)))}')
+    w, h, _ = video_info(f)
+    # NVDEC decodes about 3x faster than the CPU, to the same bytes; ffmpeg falls back to the CPU by itself without it
+    dec = subprocess.Popen(['ffmpeg', '-loglevel', 'error', '-hwaccel', 'cuda', *(['-ss', start] if start is not None else []), '-i', f,
+                            *(['-frames:v', str(count)] if count else []), '-map', '0:v:0',
+                            '-vf', 'extractplanes=y,format=gray', '-f', 'rawvideo', '-'], stdout=subprocess.PIPE)
+    sc = subprocess.Popen([COMPOSITOR, '--scan-luma', f'{w}x{h}'], stdin=dec.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    dec.stdout.close()                                # the scan holds the pipe now
+    try:
+        out = sc.communicate()[0]
+        dec.wait()
+    except BaseException:                             # interrupted: don't leave a long decode running
+        for p in (dec, sc): p.kill(); p.wait()
+        raise
+    line = next((l for l in out.splitlines() if l.startswith('SCAN ')), None)
+    if dec.returncode or sc.returncode or not line:
+        raise RuntimeError(f'scanning {f} failed: ' + (out.strip()[-300:] or f'ffmpeg exited with {dec.returncode}'))
+    _, n, pos = line.split()
+    return int(n), [] if pos == '-' else frame_list(pos)
 
 
 def scan(videos):
-    worst = 0
+    """Scan each video and print what was found. Returns each one's flagged frames (None: it could not be scanned)."""
+    found = []
     for f in videos:
-        n, bad = scan_frames(f)
-        say(f'scan {os.path.basename(f)}: {n} frames, {len(bad)} one-frame flickers', [round(i / 60, 2) for i in bad[:12]] if bad else '')
-        worst = max(worst, len(bad))
-    return worst
+        try: n, bad = scan_frames(f); fps = video_info(f)[2]
+        except RuntimeError as e: say(f'scan: {e}'); found.append(None); continue
+        say(f'scan {os.path.basename(f)}: {n} frames, {len(bad)} one-frame flickers',
+            ', '.join(f'{i} ({i / fps:.2f} s)' for i in bad[:12]) + (' …' if len(bad) > 12 else ''))
+        found.append(bad)
+    return found
 
 
 def count_frames(f):
@@ -986,10 +1017,9 @@ def join(pieces, dst, tmp):
     if r.returncode: raise RuntimeError('joining: ' + r.stderr.strip()[:300])
 
 
-def even_times(f, fps):
-    """None if frame i is at i / fps for every frame (to within a tick), else the first frame that is not."""
-    _, times = packets(f)
-    return next((i for i, t in enumerate(times) if abs(float(t) - i / fps) > 0.5 / fps / 10), None)
+def first_uneven(times, fps):
+    """None if frame i is at i / fps for every frame (to within a tenth of a frame), else the first frame that is not."""
+    return next((i for i, t in enumerate(times) if abs(float(t) - i / fps) > 0.1 / fps), None)
 
 
 def repair_env():
@@ -1021,7 +1051,8 @@ def check_and_repair(a, page, out, force=(), scan_too=True, prescan=None):
     is part of the animation: the re-recording drew the same picture.
     force: frames to re-record regardless (frames that never reached the compositor).
     prescan: (frames, flagged) from the compositor, which scans the frames as it writes them; the finished file is then
-    only counted, not decoded. Without it (--check file) the file itself is scanned."""
+    only counted, not decoded. Without it (--check file) the file itself is scanned. After a repair only the frames
+    whose verdict can have changed are scanned again: each re-recorded stretch and the frame on either side of it."""
     t0 = time.time()
     where = ''
     if prescan and scan_too:
@@ -1056,8 +1087,9 @@ def check_and_repair(a, page, out, force=(), scan_too=True, prescan=None):
         if cur < total: pieces.append((out, times[cur], None))
         fixed = os.path.join(tmp, 'fixed.mp4')
         join(pieces, fixed, tmp)
-        if count_frames(fixed) != total: raise RuntimeError(f'repaired video has {count_frames(fixed)} frames, expected {total}')
-        odd = even_times(fixed, a.fps)
+        fkeys, ftimes = packets(fixed)
+        if len(ftimes) != total: raise RuntimeError(f'repaired video has {len(ftimes)} frames, expected {total}')
+        odd = first_uneven(ftimes, a.fps)
         if odd is not None: raise RuntimeError(f'repaired video: frame {odd} is not at {odd / a.fps:.4f} s')
         shutil.copyfile(fixed, swap)                  # beside the video first, then one rename: an interruption leaves
         os.replace(swap, out)                         # the recorded video whole (/tmp is often another filesystem)
@@ -1070,7 +1102,13 @@ def check_and_repair(a, page, out, force=(), scan_too=True, prescan=None):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         if os.path.exists(swap): os.remove(swap)
-    _, after = scan_frames(out) if scan_too else (0, [])
+    after = set()
+    for s, e in spans if scan_too else []:
+        lo, hi = max(0, s - 1), min(total - 1, e)     # the stretch, and the frame on either side (its neighbour changed)
+        k0 = max(k for k in fkeys if k <= max(0, lo - 1))   # each needs its own neighbours: decode from the keyframe before
+        _, flagged = scan_frames(out, ftimes[k0], min(total, hi + 2) - k0)
+        after |= {k0 + i for i in flagged if lo <= k0 + i <= hi}
+    after = sorted(after)
     again = sorted(set(after) & set(bad))
     say(f'check: re-recorded {len(spans)} stretch(es), {sum(e - s for s, e in spans)} frames, in {time.time() - t0:.1f} s; '
         + (f'{len(again)} frame(s) flagged again after re-rendering: part of the animation itself, not glitches' if again else 'scan is clean now')
@@ -1079,7 +1117,8 @@ def check_and_repair(a, page, out, force=(), scan_too=True, prescan=None):
 
 
 def cmd_scan(a):
-    return 1 if scan(a.videos) else 0
+    found = scan(a.videos)
+    return 2 if None in found else 1 if any(found) else 0
 
 
 def cmd_selftest(a):
@@ -1193,4 +1232,6 @@ def build_parser():
 
 if __name__ == '__main__':
     a = build_parser().parse_args()
-    sys.exit(a.func(a))
+    signal.signal(signal.SIGTERM, _sigterm)          # SIGTERM stops any command the way Ctrl-C does, so it cleans up
+    try: sys.exit(a.func(a))
+    except KeyboardInterrupt: say('interrupted'); sys.exit(130)

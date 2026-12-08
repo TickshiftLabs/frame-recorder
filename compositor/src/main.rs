@@ -17,6 +17,8 @@
 //!   --control        read commands from stdin (below); without them no range is set and nothing is written
 //!   --no-scan        don't look for one-frame flickers among the frames written (profiling)
 //!   --debug-drop N   testing: discard frame N as if Chrome had never delivered it (exercises the missing-frame path)
+//!   --scan-luma WxH  no compositor: scan a finished video for one-frame flickers (flicker.rs). Reads its frames' luma
+//!                    planes (W x H bytes each) from stdin until the end, prints `SCAN <frames> <positions>` and exits
 //!   -h, --help       print the usage
 //! A bad or unknown flag prints one line on stderr and exits with code 2.
 //!
@@ -43,6 +45,7 @@
 //! STATS).
 
 mod capture;
+mod flicker;
 
 use std::{
     collections::HashMap,
@@ -113,6 +116,7 @@ const REFRESH_HZ: f64 = 1000.0;
 
 const USAGE: &str = "\
 usage: fr-compositor --video WxH [--video-fd N] [--socket NAME] [--node PATH] [--control] [--no-scan] [--debug-drop N]
+       fr-compositor --scan-luma WxH < frames
 
 frame-recorder's headless Wayland compositor. Chrome connects to it as its display; every frame it commits is
 converted to NV12 on the GPU and written, in frame order, to the video fd. recorder.py starts it for each recording.
@@ -125,6 +129,8 @@ converted to NV12 on the GPU and written, in frame order, to the video fd. recor
                    `end` (finish the video with the frames that arrived), `quit`
   --no-scan        don't look for one-frame flickers among the frames written
   --debug-drop N   testing: discard frame N as if Chrome had never delivered it
+  --scan-luma WxH  no compositor: read a finished video's luma planes (W x H bytes per frame) from stdin, and print
+                   `SCAN <frames> <positions>`: its one-frame flickers, by the test used while recording
   -h, --help       print this help
 ";
 
@@ -141,6 +147,8 @@ struct Args {
     debug_drop: Option<u32>,
     /// don't look for one-frame flickers among the frames written (profiling)
     no_scan: bool,
+    /// no compositor: scan the luma planes of this size on stdin for flickers
+    scan_luma: Option<(usize, usize)>,
 }
 
 impl Args {
@@ -165,6 +173,7 @@ fn parse_args() -> Args {
         control: false,
         debug_drop: None,
         no_scan: false,
+        scan_luma: None,
     };
     let mut video_given = false;
     let mut it = std::env::args().skip(1);
@@ -202,10 +211,18 @@ fn parse_args() -> Args {
                     Err(_) => bad_args(&format!("--debug-drop {s}: expected a frame number")),
                 }
             }
+            "--scan-luma" => {
+                let s = v();
+                let size = s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                match size {
+                    Some((w, h)) if w > 0 && h > 0 => a.scan_luma = Some((w, h)),
+                    _ => bad_args(&format!("--scan-luma {s}: expected WxH, e.g. 1920x1080")),
+                }
+            }
             _ => bad_args(&format!("unknown argument {k} (see --help)")),
         }
     }
-    if !video_given {
+    if !video_given && a.scan_luma.is_none() {
         bad_args("--video WxH is required (see --help)");
     }
     a
@@ -579,6 +596,9 @@ fn main() {
         .with_writer(std::io::stderr)
         .init();
     let args = parse_args();
+    if let Some((w, h)) = args.scan_luma {
+        return scan_luma(w, h);
+    }
 
     // 1. GPU: an EGL display straight on the render node (no window system, no screen)
     let device = EGLDevice::enumerate()
@@ -847,6 +867,27 @@ fn main() {
 }
 
 /// 3,4,5,9 -> "3-5,9"
+/// `--scan-luma WxH`: the flicker scan of a finished video, whose decoded luma planes arrive on stdin. A trailing
+/// partial frame is ignored.
+fn scan_luma(w: usize, h: usize) {
+    use std::io::Read;
+    let mut input = std::io::stdin().lock();
+    let mut frame = vec![0u8; w * h];
+    let mut scan = flicker::Scan::new(w, h);
+    let mut flagged = Vec::new();
+    loop {
+        match input.read_exact(&mut frame) {
+            Ok(()) => flagged.extend(scan.push(&frame).map(|f| f as u32)),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => {
+                println!("FAILED reading the frames: {e}");
+                std::process::exit(1)
+            }
+        }
+    }
+    println!("SCAN {} {}", scan.scanned(), if flagged.is_empty() { "-".into() } else { ranges(&flagged) });
+}
+
 fn ranges(v: &[u32]) -> String {
     let mut out = Vec::new();
     let mut i = 0;
