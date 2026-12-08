@@ -303,6 +303,16 @@ impl App {
         if n == 1 {
             println!("FIRST FRAME at {:.0} ms ({desc}, explicit sync: {fenced})", self.ms());
         }
+        // Chrome draws in software when it has no GPU (or hardware acceleration is off), and then sends shared-memory
+        // buffers, which are never converted. Fail at the first one, not after the page has drawn every frame for nothing.
+        if dmabuf.is_none() && self.capture.is_some() {
+            self.finished = Some(format!(
+                "FAILED Chrome is drawing without the GPU: its window came in a shared-memory buffer ({desc}), not a GPU buffer. \
+                 Check chrome://gpu, and that no --chrome-flag (such as --disable-gpu) turns hardware acceleration off"
+            ));
+            self.signal.stop();
+            return;
+        }
         if let (Some(dmabuf), Some(cap)) = (dmabuf.as_ref(), self.capture.as_mut()) {
             if !self.renderer.egl_context().dmabuf_render_formats().contains(&dmabuf.format()) {
                 self.finished = Some(format!("FAILED Chrome's buffer format {:?} can only be imported as an external texture", dmabuf.format()));

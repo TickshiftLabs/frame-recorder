@@ -9,7 +9,8 @@
 <canvas id="c"></canvas>
 <script type="module">
 // A deterministic test pattern rendered at 2x (3840x2160), like the animation pages:
-//  - top row: the frame number as 12 bit blocks (white = 1), so the decoded video proves no frame was dropped, doubled or reordered
+//  - top row: the frame number as 20 bit blocks (white = 1), so the decoded video proves no frame was dropped, doubled or
+//    reordered (up to 1,048,576 frames: 4.8 hours at 60 fps)
 //  - a 1-px checkerboard patch that must come out mid-grey after the 2x box downscale
 //  - a moving bar and drifting gradient, so the encoder has real motion to deal with
 const Q = new URLSearchParams(location.search), FPS = +(Q.get('fps') || 60);
@@ -27,8 +28,8 @@ void main() {
   vec3 c = vec3(.15 + .1 * sin(p.x / 400. + t), .2, .3 + .1 * cos(p.y / 300. - t * 1.3));
   if (abs(p.x - mod(t * 900., 3840.)) < 60. && p.y > 700.) c = vec3(.9, .5, .1);
   if (p.y >= 160. && p.y < 400. && p.x >= 160.) {
-    int b = int(floor((p.x - 160.) / 280.));
-    if (b < 12 && mod(p.x - 160., 280.) < 240.) c = vec3(((n >> (11 - b)) & 1) == 1 ? 1. : 0.);
+    int b = int(floor((p.x - 160.) / 180.));
+    if (b < 20 && mod(p.x - 160., 180.) < 150.) c = vec3(((n >> (19 - b)) & 1) == 1 ? 1. : 0.);
   }
   if (p.x >= 160. && p.x < 960. && p.y >= 1600. && p.y < 2000.) c = vec3(mod(floor(p.x) + floor(p.y), 2.));
   if (glitch == 1 && p.y > 600.) c = vec3(0.);                                    // a simulated dropped draw call

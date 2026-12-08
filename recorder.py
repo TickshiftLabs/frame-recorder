@@ -24,6 +24,7 @@ COMPOSITOR = os.path.join(HERE, 'compositor', 'target', 'release', 'fr-composito
 STRIP_ROWS = 8                                       # rows below the picture carrying the frame number (rec.js)
 STATUS_DIR = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'frame-recorder', 'runs')
 RUNNING = ('starting', 'recording', 'finishing')
+KEEP_RUNS = 200                                       # status files kept: the newest recordings' (and any still running)
 
 
 def say(*a):
@@ -840,6 +841,7 @@ def cmd_record(a):
         except OSError: pass
     elif os.path.exists(chrome_log):
         say(f'chrome log kept: {chrome_log}')
+    prune_status(a.status_dir)
     return 0 if ok else 1
 
 
@@ -857,6 +859,24 @@ def child_args(a, page, out, name, extra):
         if getattr(a, flag): args.append('--' + flag.replace('_', '-'))
     for f in a.chrome_flag or []: args += ['--chrome-flag', f]
     return args + extra
+
+
+def prune_status(status_dir, keep=KEEP_RUNS):
+    """Delete the status files and kept Chrome logs of all but the newest `keep` recordings, except those still running."""
+    try: names = os.listdir(status_dir)
+    except OSError: return
+    ends = ('.json', '.chrome.log', '.json.tmp')      # .tmp: a status write cut short
+    ids = sorted({f[:-len(e)] for f in names for e in ends if f.endswith(e)}, reverse=True)   # ids start with the date and time: newest first
+    for i in ids[keep:]:
+        try: d = json.load(open(os.path.join(status_dir, i + '.json')))
+        except (OSError, ValueError): d = {}
+        if d.get('state') in RUNNING:
+            try: os.kill(int(d['pid']), 0); continue  # still running
+            except PermissionError: continue
+            except (ProcessLookupError, KeyError, TypeError, ValueError): pass
+        for ext in ends:
+            try: os.remove(os.path.join(status_dir, i + ext))
+            except OSError: pass
 
 
 def cmd_status(a):
@@ -1074,19 +1094,26 @@ def cmd_selftest(a):
     if qs: args += ['--query', '&'.join(qs)]
     rc = cmd_record(build_parser().parse_args(args))
     if rc: say(f'selftest FAILED: recording did not complete (kept {tmp})'); return 1
+    # Frame by frame, so memory stays flat however long the test. The 20 code blocks sit at x = 160 + 180 b .. +150,
+    # y = 160..400 in the 4K source, i.e. centre (58.75 + 45 b, 70) at 960x540.
     w, h = 960, 540
-    raw = subprocess.run(['ffmpeg', '-loglevel', 'error', '-i', out, '-vf', f'scale={w}:{h}', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], capture_output=True).stdout
-    v = np.frombuffer(raw, np.uint8).reshape(-1, h, w)
-    # the 12 code blocks sit at x = 160 + 280 b .. +240, y = 160..400 in the 4K source, i.e. centre (70 + 70 b, 70) at 960x540
-    codes = [sum(int(f[70, 70 + 70 * b] > 128) << (11 - b) for b in range(12)) for f in v]
+    dec = subprocess.Popen(['ffmpeg', '-loglevel', 'error', '-i', out, '-vf', f'scale={w}:{h}', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], stdout=subprocess.PIPE)
+    xs = [round(58.75 + 45 * b) for b in range(20)]
+    codes, checker, bright = [], 0.0, {}
+    while len(buf := dec.stdout.read(w * h)) == w * h:
+        f = np.frombuffer(buf, np.uint8).reshape(h, w)
+        codes.append(sum(int(f[70, x] > 128) << (19 - b) for b, x in enumerate(xs)))
+        checker += float(f[405:495, 45:235].mean())  # a 1-px checkerboard at 4K must average to mid-grey
+        if a.glitch is not None and len(codes) - 1 in (a.glitch - 1, a.glitch): bright[len(codes) - 1] = float(f[160:390].mean())
+    dec.wait()
+    checker /= max(1, len(codes))
     expected = list(range(round(secs * fps)))
-    checker = float(v[:, 405:495, 45:235].mean())        # a 1-px checkerboard at 4K must average to mid-grey
     problems = []
     if codes != expected:
         first = next((i for i, (c, e) in enumerate(zip(codes, expected)) if c != e), min(len(codes), len(expected)))
         problems.append(f'frame order: {len(codes)} frames decoded, first mismatch at {first} (got {codes[first:first + 5]})')
-    if a.glitch is not None and 0 < a.glitch < len(v) - 1:   # the blanked frame must have been repaired: it looks like its neighbours
-        g, nb = float(v[a.glitch, 160:390].mean()), float(v[a.glitch - 1, 160:390].mean())
+    if a.glitch is not None and 0 < a.glitch < len(codes) - 1:   # the blanked frame must have been repaired: it looks like its neighbours
+        g, nb = bright[a.glitch], bright[a.glitch - 1]
         if g < 25 or abs(g - nb) > 15: problems.append(f'glitch: frame {a.glitch} still looks blanked (brightness {g:.0f} vs {nb:.0f} next to it)')
         else: say(f'selftest: frame {a.glitch} was blanked in the recording and is repaired (brightness {g:.0f}, neighbour {nb:.0f})')
     if not 110 <= checker <= 145:

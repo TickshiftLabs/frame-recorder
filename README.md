@@ -157,7 +157,8 @@ Every recording reports progress three ways:
   `██████░░░░░░░░░░░░░░  31.4%  frame 942/3000  14.1 fps  ETA 2m26s  GPU 25% 880 MiB`.
 * **Status file.** `~/.cache/frame-recorder/runs/<id>.json` is rewritten atomically about twice a second. It holds the
   state (`starting` → `recording` → `finishing` → `done`/`failed`), frames/total, percent, current and average fps, ETA,
-  GPU load and memory, any error, and a result summary at the end.
+  GPU load and memory, any error, and a result summary at the end. The newest 200 are kept (and any of a recording still
+  running); older ones are deleted at the end of each recording.
 
 `recorder.py status` reads those files: it shows running recordings plus the most recent finished ones, with progress
 bars, and notices recordings whose process died. Use `--watch` for a live view, `--json` for programs, and `--clean` to
@@ -172,7 +173,8 @@ blank page, attaches, and only then navigates to the page, so it sees everything
   `--page-console` prints all of its output.
 * **CDN cache.** Files the page loads from jsdelivr, unpkg, cdnjs, esm.sh or skypack (three.js and its add-ons) are
   served from `~/.cache/frame-recorder/cdn`. Each file is downloaded once, with a 20 s timeout and retries; after that
-  recordings need no network. `--no-cdn-cache` turns this off.
+  recordings need no network. `--no-cdn-cache` turns this off. Cached files never expire, so a recording and any later
+  repair of it use the same library; delete the folder to fetch fresh copies.
 * **Start-up timeout.** If the page has not started recording within `--start-timeout` seconds (default 60), the
   recorder prints a diagnosis and relaunches a fresh browser, up to `--start-retries` times (default 1). The diagnosis
   covers the requests the page made to the recorder, network requests still pending or failed, CDN errors, the last
