@@ -778,7 +778,8 @@ def cmd_record(a):
         if a.frames: ok = False                        # a repair recording: the parent decides
     if ok and (a.check != 'none' or missing) and not a.frames:
         prescan = S.native_result.get('scan') if a.check == 'after' else None   # the compositor scanned while recording
-        chk = check_and_repair(a, page, out, force=missing, scan_too=a.check != 'none', prescan=prescan); flick = chk['remaining']; ok = chk['ok']
+        try: chk = check_and_repair(a, page, out, force=missing, scan_too=a.check != 'none', prescan=prescan); flick = chk['remaining']; ok = chk['ok']
+        except KeyboardInterrupt: S.fail('interrupted during the check'); ok = False
     elif ok and a.scan:
         flick = scan([out])
     if not ok and rc not in (0, None):
@@ -934,6 +935,21 @@ def repair_env():
     return dict(os.environ, FRAME_RECORDER_COMPOSITOR_ARGS=' '.join(keep))
 
 
+def run_repair(args):
+    """Run a re-recording; returns (exit code, its output). It runs in its own session, so Ctrl-C reaches only this
+    process, which then stops it with SIGTERM and waits while it shuts its browser and compositor down and removes its
+    browser profile. (subprocess.run would kill it outright after 0.25 s, leaving the profile behind in /tmp.)"""
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=repair_env(), start_new_session=True)
+    try:
+        log = p.communicate()[0]
+        return p.returncode, log
+    except BaseException:
+        p.terminate()
+        try: p.wait(20)
+        except subprocess.TimeoutExpired: os.killpg(p.pid, signal.SIGKILL); p.wait()
+        raise
+
+
 def check_and_repair(a, page, out, force=(), scan_too=True, prescan=None):
     """'Check afterwards': scan the video for one-frame flickers. For each, re-record only the keyframe-aligned
     stretch around it (about a second), splice it in with stream copies, scan again. A frame flagged again after that
@@ -958,16 +974,17 @@ def check_and_repair(a, page, out, force=(), scan_too=True, prescan=None):
     keys = sorted(set(keys + [total]))
     spans = sorted({(max(k for k in keys if k <= f), min(k for k in keys if k > f)) for f in bad})
     tmp = tempfile.mkdtemp(prefix='frame-recorder-repair-')
+    swap = out + '.repaired'
     try:
         pieces, cur = [], 0
         for i, (s, e) in enumerate(spans):
             if cur < s: pieces.append((out, times[cur], times[s]))
             seg = os.path.join(tmp, f'fix{i}.mp4')
             for attempt in (1, 2):                    # a second try if the re-recording itself lost a frame
-                r = subprocess.run(child_args(a, page, seg, f'repair {s}-{e - 1}', ['--frames', f'{s}:{e}']), capture_output=True, text=True, env=repair_env())
-                if not r.returncode: break
-            if r.returncode:
-                why = [l[6:] for l in r.stdout.splitlines() if any(w in l for w in ('FAILED', 'INCOMPLETE', 'never reached'))] or r.stdout.splitlines()[-3:]
+                rc, log = run_repair(child_args(a, page, seg, f'repair {s}-{e - 1}', ['--frames', f'{s}:{e}']))
+                if not rc: break
+            if rc:
+                why = [l[6:] for l in log.splitlines() if any(w in l for w in ('FAILED', 'INCOMPLETE', 'never reached'))] or log.splitlines()[-3:]
                 say(f'check: re-recording frames {s}-{e - 1} failed twice:', ' | '.join(why)[:400])
                 return {'ok': False, 'flagged': len(bad), 'repaired': 0, 'remaining': len(bad)}
             pieces.append(seg); cur = e
@@ -977,12 +994,17 @@ def check_and_repair(a, page, out, force=(), scan_too=True, prescan=None):
         if count_frames(fixed) != total: raise RuntimeError(f'repaired video has {count_frames(fixed)} frames, expected {total}')
         odd = even_times(fixed, a.fps)
         if odd is not None: raise RuntimeError(f'repaired video: frame {odd} is not at {odd / a.fps:.4f} s')
-        shutil.move(fixed, out)
+        shutil.copyfile(fixed, swap)                  # beside the video first, then one rename: an interruption leaves
+        os.replace(swap, out)                         # the recorded video whole (/tmp is often another filesystem)
+    except KeyboardInterrupt:
+        say('check: interrupted; the video is as recorded, without repairs')
+        raise
     except Exception as e:
         say('check: repair failed:', e)
         return {'ok': False, 'flagged': len(bad), 'repaired': 0, 'remaining': len(bad)}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+        if os.path.exists(swap): os.remove(swap)
     _, after = scan_frames(out) if scan_too else (0, [])
     again = sorted(set(after) & set(bad))
     say(f'check: re-recorded {len(spans)} stretch(es), {sum(e - s for s, e in spans)} frames, in {time.time() - t0:.1f} s; '
