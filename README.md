@@ -4,6 +4,11 @@ A frame-exact video recorder for procedural web animations: canvas, WebGL and th
 function of time. It records nothing in real time. It asks the page for frame 0, 1, 2 … at exact times, so the video
 never drops or doubles a frame, however heavy a frame is, and a light page records faster than real time.
 
+![Ink & Mist: an ink landscape paints itself, from mountains and a cliff to a pine, a boat, the sun, birds and a blossoming branch](examples/ink.webp)
+
+*`examples/ink.html`: 50 seconds at 1080p and 60 fps, recorded in 6.5 s with `--fast`. Shown here at 5× speed, as an
+800-pixel animated WebP.*
+
 * **Every frame exactly once, in order.** Each frame carries its number to the recorder, so a missing or repeated frame
   is caught, not guessed at.
 * **Faster than real time** on light pages: about 400 frames a second at 1080p, limited by the video encoder.
