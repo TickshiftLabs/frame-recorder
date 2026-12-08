@@ -133,6 +133,10 @@ class Encoder:
         except Exception:
             pass
 
+    def abort(self):
+        """Stop it without finishing the file (nothing was recorded)."""
+        if self.proc and self.proc.poll() is None: self.proc.kill(); reap(self.proc, 5)
+
     def close(self):
         if self.null: return 0
         if not self.proc: return None
@@ -160,8 +164,10 @@ def reap(proc, timeout):
 
 # ───────────────────────────── the page's side of the conversation ─────────────────────────────
 class Session:
-    def __init__(self, enc):
-        self.enc, self.total, self.stats, self.error = enc, None, None, None
+    def __init__(self, expect):
+        self.expect = expect                          # (width, height, fps) the display and encoder were set up for
+        self.wants = self.cfg = None                  # what the page asked for instead / what it is recording
+        self.total, self.stats, self.error = None, None, None
         self.done = threading.Event()
         self.started = threading.Event()              # the page began recording (rec.js /start)
         self.requests = []                            # recent non-frame requests to our server, for start-up diagnosis
@@ -169,6 +175,12 @@ class Session:
         self.native = None                            # the compositor, which writes the frames itself
         self.native_written, self.native_result = 0, {}
         self.page_done = threading.Event()
+
+    def reset(self, expect):
+        """Start again, set up for `expect`: forget the first page load (its requests stay, for diagnosis)."""
+        self.expect, self.wants, self.cfg, self.total, self.stats = expect, None, None, None, None
+        self.started.clear(); self.page_done.clear()
+        self.native_written, self.native_result, self.last_frame = 0, {}, time.time()
 
     def note_request(self, method, path, code):
         self.requests.append(f'{method} {path.split("?")[0]} {code}')
@@ -204,11 +216,15 @@ class Session:
         self.done.set()
 
     def handle(self, path, body):
-        p, _, qs = path.partition('?')
-        q = urllib.parse.parse_qs(qs)
+        """A message from rec.js; returns the reply's body."""
+        p = path.partition('?')[0]
+        if self.wants: return b''                     # the page being replaced: it has stopped and is about to be closed
         if p == '/__rec/start':
             cfg = json.loads(body)
-            self.total = cfg['frames']
+            if (cfg['width'], cfg['height'], cfg['fps']) != self.expect:
+                self.wants = (cfg['width'], cfg['height'], cfg['fps'])
+                return b'restart'                     # the recorder starts again at this size and frame rate
+            self.cfg, self.total = cfg, cfg['frames']
             self.native.send(f"range {cfg['first']} {cfg['last']}")
             part = f" (frames {cfg['first']}-{cfg['last'] - 1} of {cfg['total']}, warm-up {cfg.get('warmup')})" if cfg['frames'] != cfg['total'] else ''
             say(f"page: {cfg['frames']} frames{part}, {cfg['width']}x{cfg['height']} @ {cfg['fps']:g} fps, from t={cfg['t0']:g}s, "
@@ -223,6 +239,7 @@ class Session:
             self.page_done.set()                     # the video is done once the compositor has written the last frame
         else:
             raise RuntimeError('unknown endpoint ' + p)
+        return b''
 
 
 def frame_list(text):
@@ -266,15 +283,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
-        status = 200
+        status, reply = 200, b''
         try:
-            self.session.handle(self.path, body)
+            reply = self.session.handle(self.path, body)
         except Exception as e:
             self.session.fail(str(e))
             status = 500
         self.send_response(status)
-        self.send_header('Content-Length', '0')
+        self.send_header('Content-Length', str(len(reply)))
         self.end_headers()
+        self.wfile.write(reply)
 
 
 # ───────────────────────────── browser, display, watchdog ─────────────────────────────
@@ -288,7 +306,7 @@ class NativeDisplay:
     def __init__(self, name, w, h, video_fd, on_line):
         if not os.access(COMPOSITOR, os.X_OK):
             raise RuntimeError(f'{COMPOSITOR} is missing: run "cargo build --release" in {os.path.dirname(os.path.dirname(os.path.dirname(COMPOSITOR)))}')
-        self.name, self.lines, self.ready = name, [], threading.Event()
+        self.name, self.lines, self.ready, self.muted = name, [], threading.Event(), False
         extra = os.environ.get('FRAME_RECORDER_COMPOSITOR_ARGS', '').split()   # testing, e.g. "--debug-drop 100"
         self.proc = subprocess.Popen([COMPOSITOR, '--socket', name, '--video', f'{w}x{h}', '--video-fd', str(video_fd), '--control', *extra],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
@@ -303,6 +321,7 @@ class NativeDisplay:
             line = line.rstrip()
             self.lines.append(line); del self.lines[:-50]
             if line.startswith('READY'): self.ready.set()
+            if self.muted: continue
             try: on_line(line)
             except Exception as e: say('compositor line not understood:', line[:120], e)
         self.ready.set()
@@ -612,37 +631,40 @@ def cmd_record(a):
     rel = os.path.relpath(page, root).replace(os.sep, '/')
     if rel.startswith('..'): sys.exit('the page must be inside --root')
     out = os.path.abspath(a.output or os.path.splitext(os.path.basename(page))[0] + '.mp4')
-    gentle = 0.0 if a.fast else a.gentle
-    q = {'record': '1', 'fps': f'{a.fps:g}', 'gentle': f'{gentle:g}'}
+    gentle = 0.0 if a.fast else a.gentle             # None: the page's (rec.js: default 1)
+    q = {'record': '1'}                                # the page's own options count, except those given here
+    if gentle is not None: q['gentle'] = f'{gentle:g}'
+    if a.fps: q['fps'] = f'{a.fps:g}'
+    # ffmpeg and the compositor start before the page says what it records: set them up for the command line, else for
+    # rec.js's defaults. A page that asks for another size or frame rate gets everything started again with its values.
     vw, vh = (int(x) for x in a.size.lower().split('x')) if a.size else (1920, 1080)
+    fps = a.fps or 60
     if a.scale: q['scale'] = a.scale
     if a.frames:
         f0, f1 = (int(x) for x in a.frames.split(':'))
         q['from'], q['to'] = str(f0), str(f1)
     if a.secs: q['secs'] = f'{a.secs:g}'
-    if a.t0: q['t0'] = f'{a.t0:g}'
+    if a.t0 is not None: q['t0'] = f'{a.t0:g}'
     if a.size:
         w, h = a.size.lower().split('x')
         q['w'], q['h'] = w, h
-    query = urllib.parse.urlencode(q) + ('&' + a.query if a.query else '')
+    page_url = lambda: f'http://127.0.0.1:{srv.server_address[1]}/{urllib.parse.quote(rel)}?' + urllib.parse.urlencode(q) + ('&' + a.query if a.query else '')
 
-    enc = Encoder(out, a.codec, a.cq, a.fps, null=a.debug_sink == 'null', preset=a.preset, maxrate=a.maxrate)
     import resource
     host_cpu0 = resource.getrusage(resource.RUSAGE_SELF)
     browser_cpu = None
-    S = Session(enc)
+    S = Session((vw, vh, fps))
     srv = http.server.ThreadingHTTPServer(('127.0.0.1', a.port), functools.partial(Handler, directory=root, session=S))
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True).start()   # shutdown() waits up to one interval (the default 0.5 s cost 0.2-0.3 s per recording)
-    url = f'http://127.0.0.1:{srv.server_address[1]}/{urllib.parse.quote(rel)}?{query}'
-    mode = 'fast' if gentle == 0 else f'gentle {gentle:g}'
-    say(f'recording {rel} -> {out}  ({mode}, {a.codec})')
+    mode = None if gentle is None else 'fast' if gentle == 0 else f'gentle {gentle:g}'
+    say(f'recording {rel} -> {out}  ({mode + ", " if mode else ""}{a.codec})')
     stem = os.path.splitext(os.path.basename(page))[0]
     name = a.name or (os.path.basename(os.path.dirname(page)) if stem == 'index' else stem)
     prog = Progress(a, name, page, out, mode)
     say(f'status: {prog.path}')
 
-    display = browser = watch = dt = None
+    enc = display = browser = watch = dt = None
     browser_kinds = None
     profile, chrome_log = None, os.path.join(a.status_dir, prog.id + '.chrome.log')
     t_start = time.time()
@@ -665,6 +687,21 @@ def cmd_record(a):
         shutil.rmtree(profile, ignore_errors=True)
         browser = None
 
+    def start_output():
+        """ffmpeg, then the compositor, which writes into it directly, at the size and frame rate set up for now."""
+        nonlocal enc, display
+        enc = Encoder(out, a.codec, a.cq, fps, null=a.debug_sink == 'null', preset=a.preset, maxrate=a.maxrate)
+        name = f'frame-recorder-{os.getpid()}' + (f'-{vw}x{vh}' if display else '')
+        if enc.null:                                   # profiling: the compositor's frames go nowhere, so the encoder can't hold anything back
+            sink = os.open(os.devnull, os.O_WRONLY)
+            display = NativeDisplay(name, vw, vh, sink, S.compositor_line)
+            os.close(sink)
+        else:
+            enc.start(vw, vh)
+            display = NativeDisplay(name, vw, vh, enc.proc.stdin.fileno(), S.compositor_line)
+            enc.proc.stdin.close()                     # the compositor holds the pipe now; ffmpeg sees the end when it exits
+        S.native = display
+
     def diagnose():
         lines = [f'requests to the recorder: {", ".join(S.requests) or "none"}']
         if dt: lines += dt.diagnosis()
@@ -672,19 +709,10 @@ def cmd_record(a):
         for l in lines: say('  ' + l)
 
     try:
-        # ffmpeg first: the compositor writes into it directly
-        if enc.null:                                   # profiling: the compositor's frames go nowhere, so the encoder can't hold anything back
-            sink = os.open(os.devnull, os.O_WRONLY)
-            display = NativeDisplay(f'frame-recorder-{os.getpid()}', vw, vh, sink, S.compositor_line)
-            os.close(sink)
-        else:
-            enc.start(vw, vh)
-            display = NativeDisplay(f'frame-recorder-{os.getpid()}', vw, vh, enc.proc.stdin.fileno(), S.compositor_line)
-            enc.proc.stdin.close()                     # the compositor holds the pipe now; ffmpeg sees the end when it exits
+        start_output()
         mark('ffmpeg + compositor started')
-        S.native = display
-        attempts = 1 + max(0, a.start_retries)
-        for attempt in range(1, attempts + 1):            # start-up: the page must begin recording within --start-timeout
+        attempts, attempt, restarted = 1 + max(0, a.start_retries), 1, False
+        while True:                                       # start-up: the page must begin recording within --start-timeout
             profile = tempfile.mkdtemp(prefix='frame-recorder-profile-')
             browser, rfd, wfd = launch_browser(a.browser, display, profile, a.chrome_flag or [], chrome_log, window=(vw, vh + STRIP_ROWS),
                                                app=f'http://127.0.0.1:{srv.server_address[1]}/__rec/blank')
@@ -694,12 +722,24 @@ def cmd_record(a):
             dt.js_profile = bool(a.js_profile)
             t_attempt, why = time.time(), None
             mark('browser launched')
-            try: dt.open(url); mark('browser ready, page opened')
+            try: dt.open(page_url()); mark('browser ready, page opened')
             except Exception as e: why = f'could not open the page ({e})'
-            while not why and not S.started.wait(0.25) and not S.done.is_set():
+            while not why and not S.started.wait(0.25) and not S.done.is_set() and not S.wants:
                 if browser.poll() is not None: why = 'the browser exited'
                 elif time.time() - t_attempt > a.start_timeout: why = f'the page did not start recording within {a.start_timeout:g} s'
                 prog.tick(S, watch)
+            if S.wants and not why and not S.done.is_set():
+                (w, h, f), had = S.wants, (vw, vh, fps)
+                if restarted: S.fail(f'the page asked for {w}x{h} at {f:g} fps after the recorder had started again at {had[0]}x{had[1]} at {had[2]:g} fps'); break
+                say(f'the page records {w}x{h} at {f:g} fps, not {vw}x{vh} at {fps:g}: starting again at its size and frame rate')
+                stop_browser()
+                enc.abort(); display.muted = True; display.stop(5)   # nothing was recorded yet
+                vw, vh, fps, restarted = w, h, f, True
+                q.update(w=str(w), h=str(h), fps=f'{f:g}')  # from now on the page is held to them, as if given on the command line
+                S.reset((vw, vh, fps))
+                start_output()
+                mark('started again at the page\'s size and frame rate')
+                continue
             if S.started.is_set() or (S.done.is_set() and not why): break
             why = why or S.error or 'the page failed before recording'
             say(f'start-up attempt {attempt}/{attempts} failed: {why}')
@@ -707,9 +747,14 @@ def cmd_record(a):
             stop_browser()
             if attempt == attempts or S.error: S.fail(why); break
             say('retrying with a fresh browser…')
-            prog.d['attempt'] = attempt + 1
+            attempt += 1
+            prog.d['attempt'] = attempt
         if S.started.is_set():
             mark('page loaded, recording starts')
+            cfg = S.cfg                                # what is recorded: repairs record the same (and need the frame rate)
+            a.fps, a.size = cfg['fps'], f"{cfg['width']}x{cfg['height']}"
+            if not a.fast and a.gentle is None: a.gentle = cfg['gentle']
+            prog.d['mode'] = 'fast' if cfg['gentle'] == 0 else f"gentle {cfg['gentle']:g}"
             dt.recording_started()
             cdn = dt.cdn
             if cdn['cache'] or cdn['download']: say(f"cdn: {cdn['cache']} file(s) from the local cache, {cdn['download']} downloaded into it")
@@ -746,7 +791,7 @@ def cmd_record(a):
         if display: display.stop(); mark('display stopped')
         srv.shutdown(); srv.server_close(); mark('server stopped')
         written = S.native_result.get('written', 0)
-        rc = enc.close(); mark('encoder finished the file')
+        rc = enc.close() if enc else None; mark('encoder finished the file')
 
     wall = time.time() - t_start
     complete = S.total is None or written == S.total
@@ -759,7 +804,7 @@ def cmd_record(a):
         host_cpu = (hc.ru_utime - host_cpu0.ru_utime) + (hc.ru_stime - host_cpu0.ru_stime)
         per = lambda s: f'{1000 * s / n:6.2f}' if s is not None else '   n/a'
         say(f'profile, wall per frame: {1000 * wall / n:.2f} ms over {n} frames (incl. ~{fmt_dur(wall - (S.stats or {}).get("wallMs", 0) / 1000)} start-up)')
-        say(f'profile, CPU per frame (ms): browser {per(browser_cpu)} · host {per(host_cpu)} · ffmpeg {per(enc.cpu_s)}')
+        say(f'profile, CPU per frame (ms): browser {per(browser_cpu)} · host {per(host_cpu)} · ffmpeg {per(enc.cpu_s if enc else None)}')
         if browser_kinds: say('profile, browser CPU per frame by process (ms, incl. start-up): ' + ' · '.join(f'{k} {per(v).strip()}' for k, v in sorted(browser_kinds.items(), key=lambda kv: -kv[1])))
         if S.native_result.get('stats'): say('profile, compositor:', S.native_result['stats'])
     size = os.path.getsize(out) / 1e6 if os.path.exists(out) else 0
@@ -807,7 +852,7 @@ def child_args(a, page, out, name, extra):
                      ('--browser', a.browser), ('--scale', a.scale),
                      ('--start-timeout', a.start_timeout), ('--start-retries', a.start_retries), ('--cdn-cache', a.cdn_cache), ('--status-dir', a.status_dir)):
         if val is not None and val != '': args += [opt, f'{val:g}' if isinstance(val, float) else str(val)]
-    args += ['--fast'] if a.fast else ['--gentle', f'{a.gentle:g}']
+    args += ['--fast'] if a.fast else ['--gentle', f'{a.gentle:g}'] if a.gentle is not None else []
     for flag in ('page_console', 'no_cdn_cache'):
         if getattr(a, flag): args.append('--' + flag.replace('_', '-'))
     for f in a.chrome_flag or []: args += ['--chrome-flag', f]
@@ -1061,12 +1106,12 @@ def build_parser():
     r.add_argument('page', help='the HTML page (its folder is served unless --root says otherwise)')
     r.add_argument('-o', '--output', help='output video (default: PAGE name .mp4 in the current folder)')
     r.add_argument('--root', help='folder to serve (default: the page\'s folder)')
-    r.add_argument('--fps', type=float, default=60)
+    r.add_argument('--fps', type=float, help="frames per second (default: the page's, else 60)")
     r.add_argument('--secs', type=float, help='duration (default: the page decides)')
-    r.add_argument('--t0', type=float, default=0, help='start time in seconds')
-    r.add_argument('--size', help='output size, e.g. 1920x1080 (default: the page decides, normally 1920x1080)')
+    r.add_argument('--t0', type=float, help="start time in seconds (default: the page's, else 0)")
+    r.add_argument('--size', help="output size, e.g. 1280x720 (default: the page's width and height, else 1920x1080)")
     speed = r.add_mutually_exclusive_group()
-    speed.add_argument('--gentle', type=float, default=1.0, help='idle k x each frame\'s work time so the desktop stays smooth (default 1 = about half load)')
+    speed.add_argument('--gentle', type=float, help="idle k x each frame's work time so the desktop stays smooth (default: the page's, else 1 = about half load)")
     speed.add_argument('--fast', action='store_true', help='full speed, no idling (use when you are away from the PC)')
     r.add_argument('--check', choices=['after', 'file', 'none'], default='after',
                    help="'after' (default): look for one-frame flickers (the compositor checks every frame as it writes it) and "

@@ -16,6 +16,7 @@ const qnum = (key, fallback) => (Q.has(key) && Q.get(key) !== '' ? Number(Q.get(
 async function post(path, body) {
   const r = await fetch('/__rec/' + path, { method: 'POST', body });
   if (!r.ok) throw new Error(`recorder rejected /__rec/${path.split('?')[0]} (HTTP ${r.status})`);
+  return r.text();
 }
 /** Print a line in the recorder's terminal. */
 export function log(msg) { return post('log', String(msg)).catch(() => {}); }
@@ -24,7 +25,8 @@ addEventListener('error', e => { post('fail', `page error: ${e.message} (${e.fil
 addEventListener('unhandledrejection', e => { post('fail', `unhandled promise rejection: ${e.reason?.stack || e.reason}`).catch(() => {}); });
 
 /**
- * Record the page. Options (most can be overridden from the URL by recorder.py):
+ * Record the page. Options (each can be overridden from the URL, which recorder.py does for every option given on its
+ * command line):
  *   canvas    the canvas to record (WebGL, WebGPU or 2D, any size), or a function returning it   (required)
  *   update + draw   the pair for scenes with state: update(t, i) moves the scene to time t and is called ONCE per frame,
  *             in order (it may step simulations, birds, particles); draw(t, i) paints the current state onto the canvas.
@@ -33,10 +35,10 @@ addEventListener('unhandledrejection', e => { post('fail', `unhandled promise re
  *   render    (t, i): the short form for scenes that are pure functions of t. With either form the last draw must happen
  *             synchronously before the call returns/resolves (WebGL canvases are cleared once the browser composites).
  *   duration  seconds to record (&secs=)        t0       start time, default 0 (&t0=)
- *   width/height  output size, default 1920x1080 (&w= &h=)
+ *   width/height  output size, default 1920x1080 (&w= &h=)      fps   frames per second, default 60 (&fps=)
+ *   gentle    rest k x each frame's drawing time, so the desktop stays smooth; default 1, 0 = full speed (&gentle=)
  *   scale     'box' (default: averages, for supersampled canvases) or 'nearest' (hard pixels, for pixel art) (&scale=)
  *   pure      true: update() needs no replay before a later start (its state depends on t alone)
- * The frame rate comes from the recorder (&fps=, default 60), and so does gentle pacing (&gentle=).
  * The page must size its scene to the output size (as the record-mode pattern does), not to the window, which is 8 px
  * taller.
  */
@@ -54,7 +56,7 @@ async function run(o) {
   const first = Math.max(0, qnum('from', 0)), last = Math.min(total, qnum('to', total)), frames = last - first;
   if (frames <= 0) throw new Error(`rec.js: empty frame range ${first}-${last}`);
   const warmup = Q.get('warmup') || (o.pure ? 'none' : 'replay');   // stateful scenes replay update() up to `first`
-  const gentle = qnum('gentle', o.gentle ?? 0);
+  const gentle = qnum('gentle', o.gentle ?? 1);
   const scale = Q.get('scale') || o.scale || 'box';
   if (scale !== 'box' && scale !== 'nearest') throw new Error(`rec.js: scale must be 'box' or 'nearest', not '${scale}'`);
   if (o.update ? typeof o.draw !== 'function' : typeof o.render !== 'function') throw new Error('rec.js: pass render(t, i), or update(t, i) together with draw(t, i)');
@@ -111,6 +113,12 @@ function gpuSync(cv) {
 
 async function present(o, c) {
   const { fps, t0, W, H, first, last, frames, warmup, gentle } = c;
+  // Tell the recorder what is about to be recorded, first. Its display and encoder were set up before the page said
+  // anything: if they have another size or frame rate, it starts again with these values and this copy of the page stops.
+  const reply = await post('start', JSON.stringify({ width: W, height: H, fps, frames, first, last, total: c.total, t0,
+                                                     gentle, scale: c.scale,
+                                                     warmup: first > 0 && o.update ? warmup : 'none', api: o.update ? 'update+draw' : 'render' }));
+  if (reply === 'restart') return new Promise(() => {});
   if (devicePixelRatio !== 1) throw new Error(`rec.js needs devicePixelRatio 1, not ${devicePixelRatio}`);
   if (innerWidth < W || innerHeight < H + STRIP_ROWS) throw new Error(`rec.js: the window is ${innerWidth}x${innerHeight}, it must be at least ${W}x${H + STRIP_ROWS}`);
   const canvas = c.source();
@@ -149,9 +157,6 @@ async function present(o, c) {
   const ms = { warmup: 0, update: 0, render: 0, gentle: 0 };
   const call = async (key, f, t, i) => { const a = performance.now(); const res = f(t, i); if (res && typeof res.then === 'function') await res; ms[key] += performance.now() - a; };
   const nextFrame = () => new Promise(res => requestAnimationFrame(res));
-  await post('start', JSON.stringify({ width: W, height: H, fps, frames, first, last, total: c.total, t0,
-                                       gentle, scale: c.scale,
-                                       warmup: first > 0 && o.update ? warmup : 'none', api: o.update ? 'update+draw' : 'render' }));
   if (first > 0 && o.update && warmup === 'replay') {
     const a = performance.now();
     for (let j = 0; j < first; j++) { const res = o.update(t0 + j / fps, j); if (res && typeof res.then === 'function') await res; }

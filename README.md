@@ -80,10 +80,14 @@ if (new URLSearchParams(location.search).has('record'))
 * **Only the canvas is recorded**, pinned to the top-left 1920×1080; the rest of the page is hidden. The page should size
   its scene to the output size in record mode (the usual pattern) and assume a devicePixelRatio of 1. A canvas that is
   not in the page (one the page composites into) is attached for the recording.
-* **Size.** Render at 2× (e.g. three.js `pixelRatio` 2) and Chrome box-filters it down to 1920×1080. For pixel art,
-  pass the small canvas with `scale: 'nearest'`, and it is enlarged with hard pixel edges.
-* **Options** in `record({...})`: `duration`, `t0`, `width`, `height`, `scale`. The command line overrides them per
-  run (`--secs --t0 --size --scale`) and sets the frame rate (`--fps`, default 60).
+* **Size.** Render at 2× (e.g. three.js `pixelRatio` 2) and Chrome box-filters it down to the output size. For pixel
+  art, pass the small canvas with `scale: 'nearest'`, and it is enlarged with hard pixel edges.
+* **Options** in `record({...})`: `duration`, `t0`, `width` and `height` (default 1920×1080), `fps` (default 60),
+  `gentle` (default 1, see [Gentle vs fast](#gentle-vs-fast)), `scale`. Any of them given on the command line wins for
+  that run: `--secs --t0 --size --fps --gentle/--fast --scale`.
+* The display and encoder are started before the page says what it records, at the command line's size and frame
+  rate, else 1920×1080 and 60 fps. A page that records another size or frame rate makes the recorder start them again
+  with its values: about 0.6 s more, and nothing to pass.
 * **Errors.** Any uncaught page error fails the recording, with the message. `rec.log('text')` prints a line in the
   recorder's terminal.
 
@@ -111,7 +115,7 @@ if (new URLSearchParams(location.search).has('record'))
 
 ### Gentle vs fast
 
-* `--gentle k` (the default, k = 1): after each frame, the page waits for the GPU to finish it and then idles k× as long
+* `--gentle k` (the default, k = 1, unless the page passes `gentle` to `record()`): after each frame, the page waits for the GPU to finish it and then idles k× as long
   as the frame took. The GPU stays around half-loaded, so the desktop stays smooth while you work. On a heavy three.js
   page: fast 102 fps with the GPU 73% busy (100% at p95); gentle 47 fps, 43%.
 * `--fast`: no idling. Use it when you're away from the PC.
