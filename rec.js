@@ -28,7 +28,7 @@ addEventListener('unhandledrejection', e => { post('fail', `unhandled promise re
  *   canvas    the canvas to record (WebGL, WebGPU or 2D, any size), or a function returning it   (required)
  *   update + draw   the pair for scenes with state: update(t, i) moves the scene to time t and is called ONCE per frame,
  *             in order (it may step simulations, birds, particles); draw(t, i) paints the current state onto the canvas.
- *             A recording that starts after frame 0 (a re-recorded stretch, a parallel slice) first replays update() for
+ *             A recording that starts after frame 0 (a re-recorded stretch) first replays update() for
  *             every earlier frame, without drawing, so the scene arrives in the same state.
  *   render    (t, i): the short form for scenes that are pure functions of t. With either form the last draw must happen
  *             synchronously before the call returns/resolves (WebGL canvases are cleared once the browser composites).
@@ -49,19 +49,17 @@ async function run(o) {
   const fps = qnum('fps', o.fps ?? 60), secs = qnum('secs', o.duration), t0 = qnum('t0', o.t0 ?? 0);
   if (!(secs > 0)) throw new Error('rec.js: no duration (pass duration to record() or &secs= in the URL)');
   const W = qnum('w', o.width ?? 1920), H = qnum('h', o.height ?? Math.round(W * 9 / 16)), total = Math.round(secs * fps);
-  // parallel recording: browser `chunk` of `chunks` records only its slice [first, last) of the frames, with global indices
-  const chunks = Math.max(1, qnum('chunks', 1)), chunk = qnum('chunk', 0);
-  // an explicit range (&from=&to=) wins: that is how the recorder re-records a single second to repair it
-  const first = Q.has('from') ? Math.max(0, qnum('from', 0)) : Math.floor(chunk * total / chunks);
-  const last = Q.has('from') ? Math.min(total, qnum('to', total)) : Math.floor((chunk + 1) * total / chunks), frames = last - first;
+  // a range (&from=&to=) records only frames [first, last), with their global indices: how the recorder re-records a
+  // single second to repair it
+  const first = Math.max(0, qnum('from', 0)), last = Math.min(total, qnum('to', total)), frames = last - first;
   if (frames <= 0) throw new Error(`rec.js: empty frame range ${first}-${last}`);
-  const warmup = Q.get('warmup') || (o.pure ? 'none' : 'replay');   // stateful scenes replay update() up to the slice start
+  const warmup = Q.get('warmup') || (o.pure ? 'none' : 'replay');   // stateful scenes replay update() up to `first`
   const gentle = qnum('gentle', o.gentle ?? 0);
   const scale = Q.get('scale') || o.scale || 'box';
   if (scale !== 'box' && scale !== 'nearest') throw new Error(`rec.js: scale must be 'box' or 'nearest', not '${scale}'`);
   if (o.update ? typeof o.draw !== 'function' : typeof o.render !== 'function') throw new Error('rec.js: pass render(t, i), or update(t, i) together with draw(t, i)');
   const source = typeof o.canvas === 'function' ? o.canvas : () => o.canvas;
-  return present(o, { fps, secs, t0, W, H, total, chunks, chunk, first, last, frames, warmup, gentle, scale, source });
+  return present(o, { fps, secs, t0, W, H, total, first, last, frames, warmup, gentle, scale, source });
 }
 
 // The window is W x (H + 8): the canvas is pinned to the top-left W x H, and a strip of 40 blocks (8 x 8 px, white = 1)
@@ -151,7 +149,7 @@ async function present(o, c) {
   const ms = { warmup: 0, update: 0, render: 0, gentle: 0 };
   const call = async (key, f, t, i) => { const a = performance.now(); const res = f(t, i); if (res && typeof res.then === 'function') await res; ms[key] += performance.now() - a; };
   const nextFrame = () => new Promise(res => requestAnimationFrame(res));
-  await post('start', JSON.stringify({ width: W, height: H, fps, frames, first, last, total: c.total, chunk: c.chunk, chunks: c.chunks, t0,
+  await post('start', JSON.stringify({ width: W, height: H, fps, frames, first, last, total: c.total, t0,
                                        gentle, scale: c.scale,
                                        warmup: first > 0 && o.update ? warmup : 'none', api: o.update ? 'update+draw' : 'render' }));
   if (first > 0 && o.update && warmup === 'replay') {
@@ -178,7 +176,7 @@ async function present(o, c) {
     }
   }
   await nextFrame(); await nextFrame();                // the last frame is on its way to the compositor
-  const st = { frames, first, last, total: c.total, chunk: c.chunk, chunks: c.chunks, width: W, height: H,
+  const st = { frames, first, last, total: c.total, width: W, height: H,
                wallMs: performance.now() - wall0, warmupMs: Math.round(ms.warmup), ms };
   for (const k in ms) ms[k] = +(ms[k] / Math.max(1, frames)).toFixed(3);
   await post('done', JSON.stringify(st));

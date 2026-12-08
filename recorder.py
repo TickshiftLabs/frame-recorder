@@ -16,7 +16,7 @@ How a recording works (see README.md for more):
   5. Afterwards, one-frame flickers and missing frames are re-recorded and spliced in.
   A watchdog kills the browser if its GPU memory runs away; --gentle (the default) leaves the GPU room for other work.
 """
-import argparse, functools, http.server, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.parse
+import argparse, functools, http.server, json, os, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEVNULL = subprocess.DEVNULL
@@ -210,7 +210,7 @@ class Session:
             cfg = json.loads(body)
             self.total = cfg['frames']
             self.native.send(f"range {cfg['first']} {cfg['last']}")
-            part = f" (slice {cfg['chunk'] + 1}/{cfg['chunks']}: frames {cfg['first']}-{cfg['last'] - 1} of {cfg['total']}, warm-up {cfg.get('warmup')})" if cfg.get('chunks', 1) > 1 else ''
+            part = f" (frames {cfg['first']}-{cfg['last'] - 1} of {cfg['total']}, warm-up {cfg.get('warmup')})" if cfg['frames'] != cfg['total'] else ''
             say(f"page: {cfg['frames']} frames{part}, {cfg['width']}x{cfg['height']} @ {cfg['fps']:g} fps, from t={cfg['t0']:g}s, "
                 f"scale {cfg.get('scale', 'box')}, {cfg.get('api', 'render')}, gentle {cfg['gentle']:g}")
             self.last_frame = time.time(); self.started.set()
@@ -605,7 +605,6 @@ def check_chrome_flags(a):
 
 def cmd_record(a):
     check_chrome_flags(a)
-    if a.parallel > 1: return cmd_parallel(a)
     signal.signal(signal.SIGTERM, _sigterm)
     page = os.path.abspath(a.page)
     if not os.path.isfile(page): sys.exit(f'no such page: {page}')
@@ -617,9 +616,6 @@ def cmd_record(a):
     q = {'record': '1', 'fps': f'{a.fps:g}', 'gentle': f'{gentle:g}'}
     vw, vh = (int(x) for x in a.size.lower().split('x')) if a.size else (1920, 1080)
     if a.scale: q['scale'] = a.scale
-    if a.chunk:
-        k, n = (int(x) for x in a.chunk.split('/'))
-        q['chunk'], q['chunks'] = str(k), str(n)
     if a.frames:
         f0, f1 = (int(x) for x in a.frames.split(':'))
         q['from'], q['to'] = str(f0), str(f1)
@@ -778,9 +774,9 @@ def cmd_record(a):
     flick, chk = None, None
     if missing:
         say(f'{len(missing)} frame(s) never reached the compositor ({", ".join(map(str, missing[:10]))}{"…" if len(missing) > 10 else ""}); '
-            'they hold copies of their predecessor' + ('' if a.chunk or a.frames else ' and are re-recorded now'))
-        if a.chunk or a.frames: ok = False             # a helper recording: the parent decides
-    if ok and (a.check != 'none' or missing) and not a.chunk and not a.frames:
+            'they hold copies of their predecessor' + ('' if a.frames else ' and are re-recorded now'))
+        if a.frames: ok = False                        # a repair recording: the parent decides
+    if ok and (a.check != 'none' or missing) and not a.frames:
         prescan = S.native_result.get('scan') if a.check == 'after' else None   # the compositor scanned while recording
         chk = check_and_repair(a, page, out, force=missing, scan_too=a.check != 'none', prescan=prescan); flick = chk['remaining']; ok = chk['ok']
     elif ok and a.scan:
@@ -801,29 +797,9 @@ def cmd_record(a):
     return 0 if ok else 1
 
 
-class GPUTotal(threading.Thread):
-    """Whole-GPU load and memory every second; calls on_full when free memory drops below the margin."""
-
-    def __init__(self, margin_mib, on_full):
-        super().__init__(daemon=True)
-        self.margin, self.on_full, self.stop = margin_mib, on_full, threading.Event()
-        self.ok, self.util, self.mem, self.peak, self.utils = shutil.which('nvidia-smi') is not None, 0, 0, 0, []
-
-    def run(self):
-        while self.ok and not self.stop.is_set():
-            try:
-                u, used, total = (int(x) for x in subprocess.run(['nvidia-smi', '--query-gpu=utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],
-                                                                  capture_output=True, text=True).stdout.split(','))
-                self.util, self.mem, self.peak = u, used, max(self.peak, used); self.utils.append(u)
-                if total - used < self.margin: self.on_full(used, total); return
-            except Exception as e:
-                say('gpu sampler error:', e)
-            self.stop.wait(1)
-
-
 def child_args(a, page, out, name, extra):
-    """The command line for a helper recording (a parallel slice or a repair): the same recording options, plus `extra`
-    (--chunk or --frames), a quiet console, its own name and no check of its own (the joined video is checked once)."""
+    """The command line for a repair recording: the same recording options, plus `extra` (--frames), a quiet console,
+    its own name and no check of its own (the repaired video is checked once)."""
     args = [sys.executable, os.path.abspath(__file__), 'record', page, '-o', out, '--name', name, '--milestone', '0', '--progress-every', '0', '--check', 'none']
     for opt, val in (('--root', a.root), ('--fps', a.fps), ('--secs', a.secs), ('--t0', a.t0), ('--size', a.size), ('--codec', a.codec),
                      ('--cq', a.cq), ('--preset', a.preset), ('--maxrate', a.maxrate), ('--query', a.query), ('--gpu-mem-limit', a.gpu_mem_limit), ('--timeout', a.timeout), ('--stall', a.stall),
@@ -835,106 +811,6 @@ def child_args(a, page, out, name, extra):
         if getattr(a, flag): args.append('--' + flag.replace('_', '-'))
     for f in a.chrome_flag or []: args += ['--chrome-flag', f]
     return args + extra
-
-
-def cmd_parallel(a):
-    """Record with N browsers at once. Each records one slice of the timeline (stateful scenes replay their updates up
-    to the slice start, so slices are identical to one continuous run); the slices are then joined without re-encoding."""
-    page = os.path.abspath(a.page)
-    if not os.path.isfile(page): sys.exit(f'no such page: {page}')
-    out = os.path.abspath(a.output or os.path.splitext(os.path.basename(page))[0] + '.mp4')
-    n = a.parallel
-    stem = os.path.splitext(os.path.basename(page))[0]
-    name = a.name or (os.path.basename(os.path.dirname(page)) if stem == 'index' else stem)
-    tmp = tempfile.mkdtemp(prefix='frame-recorder-parallel-')
-    mode = 'fast' if a.fast else f'gentle {a.gentle:g}'
-    say(f'recording {os.path.basename(page)} -> {out} with {n} browsers in parallel ({mode}, {a.codec})')
-    prog = Progress(a, f'{name}×{n}', page, out, f'{mode}, {n} browsers')
-    say(f'status: {prog.path}')
-
-    class Agg:                                        # what Progress needs: frames done and total, summed over slices
-        frames, total = 0, None
-    agg, failed, children, logs, status = Agg(), [], [], [], [None] * n
-
-    def stop_all(why):
-        if not failed: failed.append(why); say('FAILED:', why)
-        for c in children:
-            if c.poll() is None: c.terminate()
-    gpu = GPUTotal(a.gpu_free_min, lambda used, total: stop_all(f'GPU memory nearly full ({used}/{total} MiB in use); fewer browsers needed'))
-    gpu.start()
-    t0 = time.time()
-    try:
-        for k in range(n):
-            logs.append(open(os.path.join(tmp, f'slice{k}.log'), 'w+'))
-            children.append(subprocess.Popen(child_args(a, page, os.path.join(tmp, f'slice{k:02d}.mp4'), f'{name}#{k + 1}', ['--chunk', f'{k}/{n}']),
-                                             stdout=logs[k], stderr=subprocess.STDOUT, start_new_session=True))
-            time.sleep(a.stagger)
-        while any(c.poll() is None for c in children):
-            for k, lg in enumerate(logs):              # each slice prints its status file path first thing
-                if status[k] is None:
-                    m = re.search(r'status: (\S+\.json)', open(lg.name).read())   # own handle: never move the child's write position
-                    if m: status[k] = m.group(1)
-            done, totals = 0, []
-            for path in status:
-                try: d = json.load(open(path)) if path else {}
-                except (OSError, ValueError): d = {}
-                done += d.get('frames') or 0
-                if d.get('total'): totals.append(d['total'])
-            agg.frames, agg.total = done, sum(totals) if len(totals) == n else None
-            for k, c in enumerate(children):
-                if c.poll() not in (None, 0): stop_all(f'slice {k + 1} failed (log: {logs[k].name})')
-            prog.tick(agg, gpu)
-            time.sleep(0.5)
-    except KeyboardInterrupt:
-        stop_all('interrupted')
-    finally:
-        for c in children:
-            try: c.wait(30)
-            except subprocess.TimeoutExpired: os.killpg(c.pid, signal.SIGKILL)
-        gpu.stop.set()
-    rec_wall = time.time() - t0
-
-    ok = not failed and all(c.returncode == 0 for c in children)
-    for k, lg in enumerate(logs):
-        text = open(lg.name).read()
-        if not ok or a.page_console:
-            for line in text.splitlines():
-                if any(w in line for w in ('FAILED', 'attempt', 'console', 'INCOMPLETE', 'diagnos', 'requests', 'chrome log')): say(f'  slice {k + 1}: {line[6:]}')
-    frames = 0
-    if ok:                                            # join: every slice starts on a keyframe, so this is a plain stream copy
-        lst = os.path.join(tmp, 'slices.txt')
-        with open(lst, 'w') as f:
-            for k in range(n): f.write(f"file '{os.path.join(tmp, f'slice{k:02d}.mp4')}'\n")
-        j0 = time.time()
-        r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', lst, '-c', 'copy', '-movflags', '+faststart', out], capture_output=True, text=True)
-        if r.returncode: ok = False; say('FAILED: joining the slices:', r.stderr.strip()[:300])
-        else:
-            frames = int(subprocess.run(['ffprobe', '-v', 'error', '-count_packets', '-select_streams', 'v', '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', out],
-                                        capture_output=True, text=True).stdout.strip() or 0)
-            if agg.total and frames != agg.total: ok = False; say(f'FAILED: joined video has {frames} frames, slices recorded {agg.total}')
-            say(f'joined {n} slices in {time.time() - j0:.1f} s')
-    wall = time.time() - t0
-    size = os.path.getsize(out) / 1e6 if ok and os.path.exists(out) else 0
-    say(f'{"done" if ok else "INCOMPLETE"}: {frames}/{agg.total or "?"} frames in {wall:.1f} s ({frames / max(wall, 1e-6):.1f} fps overall, '
-        f'{n} browsers; recording {rec_wall:.1f} s) -> {out} ({size:.1f} MB)')
-    per = []
-    for k, path in enumerate(status):
-        try: d = json.load(open(path)); per.append(f"#{k + 1} {d.get('elapsed_s', 0):.0f}s")
-        except (OSError, ValueError, TypeError): per.append(f'#{k + 1} ?')
-    say('slices: ' + ', '.join(per))
-    if gpu.utils: say(f'gpu (whole card): peak memory {gpu.peak} MiB, mean utilisation {sum(gpu.utils) / len(gpu.utils):.0f}%')
-    flick, chk = None, None
-    if ok and a.check != 'none':
-        chk = check_and_repair(a, page, out); flick = chk['remaining']; ok = chk['ok']
-    elif ok and a.scan:
-        flick = scan([out])
-    prog.d['frames'] = frames
-    prog.finish('done' if ok else 'failed', error=None if ok else (failed[0] if failed else 'a slice failed'),
-                result={'frames': frames, 'wall_s': round(wall, 1), 'fps': round(frames / max(wall, 1e-6), 2), 'browsers': n, 'mb': round(size, 1),
-                        'gpu_peak_mib': gpu.peak, 'flickers': flick, 'check': chk}, percent=100.0 if ok else prog.d['percent'])
-    if ok: shutil.rmtree(tmp, ignore_errors=True)
-    else: say(f'slice files and logs kept in {tmp}')
-    return 0 if ok else 1
 
 
 def cmd_status(a):
@@ -1064,7 +940,7 @@ def check_and_repair(a, page, out, force=(), scan_too=True, prescan=None):
     is part of the animation: the re-recording drew the same picture.
     force: frames to re-record regardless (frames that never reached the compositor).
     prescan: (frames, flagged) from the compositor, which scans the frames as it writes them; the finished file is then
-    only counted, not decoded. Without it (--parallel, --check file) the file itself is scanned."""
+    only counted, not decoded. Without it (--check file) the file itself is scanned."""
     t0 = time.time()
     where = ''
     if prescan and scan_too:
@@ -1129,7 +1005,6 @@ def cmd_selftest(a):
     args += ['--fast'] if a.fast else ['--gentle', f'{a.gentle:g}']
     qs = (['api=ud'] if a.api == 'ud' else []) + ([f'glitch={a.glitch}'] if a.glitch is not None else [])
     if qs: args += ['--query', '&'.join(qs)]
-    if a.parallel > 1: args += ['--parallel', str(a.parallel)]
     rc = cmd_record(build_parser().parse_args(args))
     if rc: say(f'selftest FAILED: recording did not complete (kept {tmp})'); return 1
     w, h = 960, 540
@@ -1196,10 +1071,6 @@ def build_parser():
     r.add_argument('--page-console', action='store_true', help="echo all of the page's console output (errors are always shown)")
     r.add_argument('--cdn-cache', default=os.path.join(os.path.dirname(STATUS_DIR), 'cdn'), help='where CDN files (three.js etc.) are cached')
     r.add_argument('--no-cdn-cache', action='store_true', help='let the browser fetch CDN files itself')
-    r.add_argument('--parallel', type=int, default=1, metavar='N', help='record with N browsers at once, each a slice of the timeline, then join (default 1)')
-    r.add_argument('--stagger', type=float, default=0.3, metavar='SECS', help='with --parallel: delay between browser launches (default 0.3)')
-    r.add_argument('--gpu-free-min', type=int, default=700, metavar='MIB', help='with --parallel: stop everything if free GPU memory falls below this (default 700)')
-    r.add_argument('--chunk', metavar='K/N', help=argparse.SUPPRESS)   # internal: this process records slice K of N
     r.add_argument('--frames', metavar='A:B', help=argparse.SUPPRESS)  # internal: this process records frames A..B-1 (a repair)
     r.add_argument('--profile', action='store_true', help='print where the time went: host stages and CPU per process, per frame')
     r.add_argument('--js-profile', metavar='FILE', help="profiling: save the page's JavaScript CPU profile (a .cpuprofile) to FILE")
@@ -1218,7 +1089,6 @@ def build_parser():
     t = sub.add_parser('selftest', help='record a test pattern and verify every frame')
     t.add_argument('--secs', type=float, default=3)
     t.add_argument('--api', choices=['render', 'ud'], default='render', help="page API to exercise: render(t), or update(t) + draw() ('ud')")
-    t.add_argument('--parallel', type=int, default=1, metavar='N', help='record with N browsers and check the joins too')
     t.add_argument('--glitch', type=int, metavar='F', help='blank most of frame F in the main recording and expect the check to repair it')
     sp = t.add_mutually_exclusive_group()
     sp.add_argument('--gentle', type=float, default=1.0)

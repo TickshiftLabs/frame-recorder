@@ -72,9 +72,8 @@ if (new URLSearchParams(location.search).has('record'))
 ```
 
 * **`update` + `draw`** is the form for scenes with state: particles, birds stepped by `dt`, fixed-step simulations.
-  `update` is called once per frame, in order. A recording that starts after frame 0 (a re-recorded stretch, a
-  `--parallel` slice) first replays `update` for every earlier frame without drawing, so the scene arrives in the same
-  state. Pass `pure: true` to skip that replay when the state depends on `t` alone.
+  `update` is called once per frame, in order. A recording that starts after frame 0 (a re-recorded stretch) first
+  replays `update` for every earlier frame without drawing, so the scene arrives in the same state. Pass `pure: true` to skip that replay when the state depends on `t` alone.
 * **`render(t, i)`** is the short form for scenes that are pure functions of `t`.
 * Either way, the last draw must happen synchronously right before the call returns or resolves. WebGL canvases are
   cleared once the browser composites.
@@ -199,9 +198,6 @@ Measured with an RTX 5070 Ti, 3,000 frames at 1080p60, `--fast`, AV1 with no cei
   on light pages, and the same on heavy ones.
 * **Presets.** p4 (the default) encodes about 1.7× faster than p7 for 0.03–0.10 dB less PSNR at the same file size.
 * **Fixed cost per recording:** about 1.1 s (Chrome start-up 0.3 s, the page until its first frame about 0.5 s).
-* **`--parallel N`** records with N browsers, each a slice of the timeline, and joins them without re-encoding. With
-  the compositor it did not help on the machine above (11.9 s with 1 browser, 11.6 s with 3), because one
-  recording already keeps the encoder or the GPU busy.
 
 ## Smaller files
 
@@ -286,7 +282,7 @@ linear), so a fix has to decode sRGB itself or copy on the GPU into the sRGB tex
 ## For developers
 
 * `recorder.py selftest` is the end-to-end test: `--fast`, `--glitch F` (a flicker to repair), `--api ud` (the
-  update + draw form), `--parallel N`.
+  update + draw form).
 * `FRAME_RECORDER_COMPOSITOR_ARGS="--debug-drop 100"` makes the compositor throw away frame 100, to test the
   missing-frame path; `--no-scan` turns its flicker scan off. `fr-compositor --help` lists its options.
 * `FRAME_RECORDER_ENCODER_ARGS` appends arguments to the ffmpeg command line.
@@ -304,6 +300,9 @@ linear), so a fix has to decode sRGB itself or copy on the GPU into the sRGB tex
   a less faithful picture.
 * **Handing frames to NVENC on the GPU** instead of through memory: measured with the encoder alone, 285 fps against
   281 at preset p7. The preset is the limit, not the copy.
+* **Several browsers at once,** each recording a slice of the timeline, joined without re-encoding. One recording
+  already keeps the GPU busy (82–84%), so more browsers only made it slower: 20.0, 20.4 and 20.7 s for a 30-second
+  three.js scene with 1, 2 and 3 browsers; 12.1, 12.9 and 13.7 s for another.
 
 ## License
 
