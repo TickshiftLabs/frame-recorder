@@ -64,9 +64,10 @@ async function run(o) {
   return present(o, { fps, secs, t0, W, H, total, first, last, frames, warmup, gentle, scale, source });
 }
 
-// The window is W x (H + 8): the canvas is pinned to the top-left W x H, and a strip of 40 blocks (8 x 8 px, white = 1)
-// below it carries the frame index (20 bits) and its complement, so the compositor knows which frame each update holds.
-const STRIP_ROWS = 8, STRIP_BITS = 40;
+// The window is W x (H + STRIP_ROWS): the canvas is pinned to the top-left W x H, and a strip of STRIP_BITS blocks below
+// it (white = 1) carries the frame number (20 bits) and its complement, so the compositor knows which frame each update
+// holds. The layout is fr-compositor's (compositor/src/protocol.rs), whose tests check this line matches it.
+const STRIP_ROWS = 8, STRIP_BITS = 40, STRIP_BLOCK = 8;
 /** yield to the event loop without timer clamping (setTimeout(0) is held to 4 ms after a few nested calls) */
 const nextTask = (() => {
   const ch = new MessageChannel(), waiting = [];
@@ -136,12 +137,12 @@ async function present(o, c) {
   if (!canvas.isConnected) document.body.appendChild(canvas);   // e.g. a page that composites into a canvas it never shows
   pin(canvas, { ...plain, position: 'fixed', left: '0px', top: '0px', width: W + 'px', height: H + 'px',
                 'z-index': '2147483646', background: '#000', 'image-rendering': c.scale === 'nearest' ? 'pixelated' : 'auto' });
-  const strip = document.createElement('canvas'); strip.width = STRIP_BITS * 8; strip.height = STRIP_ROWS;
-  pin(strip, { ...plain, position: 'fixed', left: '0px', top: H + 'px', width: STRIP_BITS * 8 + 'px', height: STRIP_ROWS + 'px',
+  const strip = document.createElement('canvas'); strip.width = STRIP_BITS * STRIP_BLOCK; strip.height = STRIP_ROWS;
+  pin(strip, { ...plain, position: 'fixed', left: '0px', top: H + 'px', width: STRIP_BITS * STRIP_BLOCK + 'px', height: STRIP_ROWS + 'px',
                'z-index': '2147483647', 'image-rendering': 'pixelated' });
   document.body.appendChild(strip);
   for (const el of new Set([canvas, strip])) for (let a = el.parentElement; a; a = a.parentElement) pin(a, untouched);
-  for (const [el, x, y, w, h, what] of [[canvas, 0, 0, W, H, 'the canvas'], [strip, 0, H, STRIP_BITS * 8, STRIP_ROWS, 'the frame-number strip']]) {
+  for (const [el, x, y, w, h, what] of [[canvas, 0, 0, W, H, 'the canvas'], [strip, 0, H, STRIP_BITS * STRIP_BLOCK, STRIP_ROWS, 'the frame-number strip']]) {
     const r = el.getBoundingClientRect();
     if (r.left !== x || r.top !== y || r.width !== w || r.height !== h)
       throw new Error(`rec.js: could not place ${what} at ${x},${y} ${w}x${h} (it is at ${r.left},${r.top} ${r.width}x${r.height})`);
@@ -151,7 +152,7 @@ async function present(o, c) {
     const lo = (~i) & 0xFFFFF;
     for (let b = 0; b < STRIP_BITS; b++) {
       const bit = b < 20 ? (i >> (19 - b)) & 1 : (lo >> (39 - b)) & 1;
-      sx.fillStyle = bit ? '#fff' : '#000'; sx.fillRect(b * 8, 0, 8, STRIP_ROWS);
+      sx.fillStyle = bit ? '#fff' : '#000'; sx.fillRect(b * STRIP_BLOCK, 0, STRIP_BLOCK, STRIP_ROWS);
     }
   };
   const ms = { warmup: 0, update: 0, render: 0, gentle: 0 };

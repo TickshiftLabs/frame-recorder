@@ -6,12 +6,12 @@
 //! (ffmpeg's stdin) strictly in frame order; capture.rs has the conversion and the writer.
 //!
 //! The window is W x (H + 8): rec.js (present mode) draws the picture and, in the 8 rows below it, a strip that carries
-//! the frame number (see capture.rs). Chrome is paced by its frame callbacks and presentation feedback: each commit is
+//! the frame number (see protocol.rs). Chrome is paced by its frame callbacks and presentation feedback: each commit is
 //! answered at once and the display reports a 1000 Hz refresh, so Chrome draws the next frame as soon as this one is in.
 //!
 //! Command line (recorder.py passes `--socket NAME --video WxH --video-fd N --control`):
 //!   --video WxH      the picture size (required)
-//!   --video-fd N     the file descriptor the NV12 frames are written to (default 1)
+//!   --video-fd N     the file descriptor the NV12 frames are written to (required: stdout carries the protocol)
 //!   --socket NAME    the Wayland socket name, in $XDG_RUNTIME_DIR (default fr-comp-<pid>)
 //!   --node PATH      the GPU render node (default /dev/dri/renderD128)
 //!   --control        read commands from stdin (below); without them no range is set and nothing is written
@@ -22,30 +22,17 @@
 //!   -h, --help       print the usage
 //! A bad or unknown flag prints one line on stderr and exits with code 2.
 //!
-//! Commands on stdin, one per line:
-//!   range A B   record frames A .. B-1; frames are written once their range is known, the video is complete at B-1
-//!   end         the page has drawn its last frame: give up on any still missing and finish the video now
-//!   quit        finish the video if it isn't yet, then shut down (the end of stdin counts as quit)
-//!
-//! Output, one line each on stdout (recorder.py reads it with stderr merged in, and echoes tracing's WARN / ERROR lines):
-//!   READY <socket> (node <path>, <n> dmabuf formats, syncobj on|off)   Chrome may connect now
-//!   RANGE A B                           a range command was taken
-//!   PROGRESS <written> <accepted>       frames written to the fd so far, and frames taken in with a frame number
-//!   IMPORT FAILED commit <n>: <error>   a committed buffer could not be imported into the GPU
-//!   UNKNOWN COMMAND <line>
-//! and once the video is finished, in this order:
-//!   STATS written <n> in <s> s (...)    counters and per-frame timings, free text
-//!   SCAN <frames scanned> <positions>   one-frame flickers among the frames written (capture.rs), e.g. `3-5,9`, or `-`
-//!   MISSING <frames>                    frames that never arrived and were filled with their predecessor, e.g. `3-5,9`;
-//!                                       only printed if there are any
-//!   DONE <n> frames  |  INCOMPLETE <END|QUIT|STOPPED>: <n> frames written  |  FAILED <reason>
-//! FAILED <reason> also comes at start-up if the converter can't be set up (e.g. an unsuitable picture size), with exit
-//! code 2. After the last line the display stays up, so Chrome can be shut down cleanly, until `quit`.
-//! Diagnostic lines, not parsed: BUFFER, FIRST FRAME, TOPLEVEL, CLIENT, NOTE, and SUMMARY and FENCE WAITS (just before
-//! STATS).
+//! The commands it reads on stdin (`range A B`, `end`, `quit`) and the lines it prints on stdout (READY, RANGE,
+//! PROGRESS, ..., then DONE, INCOMPLETE or FAILED) are defined, with what each means, in protocol.rs, and
+//! tests/protocol.txt has an example of each. stdout carries nothing else: logs go to stderr. After the last line the
+//! display stays up, so Chrome can be shut down cleanly, until `quit`.
 
 mod capture;
 mod flicker;
+mod order;
+mod protocol;
+
+use protocol::{Command, Line};
 
 use std::{
     collections::HashMap,
@@ -115,14 +102,14 @@ use smithay::{
 const REFRESH_HZ: f64 = 1000.0;
 
 const USAGE: &str = "\
-usage: fr-compositor --video WxH [--video-fd N] [--socket NAME] [--node PATH] [--control] [--no-scan] [--debug-drop N]
+usage: fr-compositor --video WxH --video-fd N [--socket NAME] [--node PATH] [--control] [--no-scan] [--debug-drop N]
        fr-compositor --scan-luma WxH < frames
 
 frame-recorder's headless Wayland compositor. Chrome connects to it as its display; every frame it commits is
 converted to NV12 on the GPU and written, in frame order, to the video fd. recorder.py starts it for each recording.
 
   --video WxH      the picture size (required); the window is W x (H+8), the 8 rows below carry the frame number
-  --video-fd N     the file descriptor the NV12 frames are written to (default 1)
+  --video-fd N     the file descriptor the NV12 frames are written to (required: stdout carries the protocol)
   --socket NAME    the Wayland socket name, in $XDG_RUNTIME_DIR (default fr-comp-<pid>)
   --node PATH      the GPU render node (default /dev/dri/renderD128)
   --control        read commands from stdin: `range A B` (record frames A..B-1; nothing is written before it),
@@ -154,7 +141,7 @@ struct Args {
 impl Args {
     /// Chrome's window: the picture and the strip below it
     fn window_size(&self) -> (i32, i32) {
-        (self.video.0, self.video.1 + capture::STRIP_ROWS)
+        (self.video.0, self.video.1 + protocol::STRIP_ROWS)
     }
 }
 
@@ -169,7 +156,7 @@ fn parse_args() -> Args {
         socket: format!("fr-comp-{}", std::process::id()),
         node: "/dev/dri/renderD128".into(),
         video: (0, 0),
-        video_fd: 1,
+        video_fd: -1,
         control: false,
         debug_drop: None,
         no_scan: false,
@@ -198,6 +185,7 @@ fn parse_args() -> Args {
             "--video-fd" => {
                 let s = v();
                 match s.parse() {
+                    Ok(1) => bad_args("--video-fd 1: stdout carries the protocol, so the frames need another fd"),
                     Ok(fd) if fd >= 0 => a.video_fd = fd,
                     _ => bad_args(&format!("--video-fd {s}: expected a file descriptor number")),
                 }
@@ -222,8 +210,13 @@ fn parse_args() -> Args {
             _ => bad_args(&format!("unknown argument {k} (see --help)")),
         }
     }
-    if !video_given && a.scan_luma.is_none() {
-        bad_args("--video WxH is required (see --help)");
+    if a.scan_luma.is_none() {
+        if !video_given {
+            bad_args("--video WxH is required (see --help)");
+        }
+        if a.video_fd < 0 {
+            bad_args("--video-fd N is required: stdout carries the protocol (see --help)");
+        }
     }
     a
 }
@@ -301,11 +294,7 @@ impl App {
             ),
         };
         if !self.buffers.contains_key(&id) {
-            println!(
-                "BUFFER #{id} {desc} on {} surface {}",
-                if is_main { "main" } else { "other" },
-                surface.id().protocol_id()
-            );
+            Line::Info(format!("BUFFER #{id} {desc} on {} surface {}", if is_main { "main" } else { "other" }, surface.id().protocol_id())).print();
             self.buffers.insert(id, desc.clone());
         }
         if !is_main {
@@ -318,7 +307,7 @@ impl App {
         }
         let n = self.frames;
         if n == 1 {
-            println!("FIRST FRAME at {:.0} ms ({desc}, explicit sync: {fenced})", self.ms());
+            Line::Info(format!("FIRST FRAME at {:.0} ms ({desc}, explicit sync: {fenced})", self.ms())).print();
         }
         // Chrome draws in software when it has no GPU (or hardware acceleration is off), and then sends shared-memory
         // buffers, which are never converted. Fail at the first one, not after the page has drawn every frame for nothing.
@@ -342,7 +331,7 @@ impl App {
                     cap.queue(&mut self.renderer, &tex, buffer.clone());
                     cap.poll(&mut self.renderer);
                 }
-                Err(e) => println!("IMPORT FAILED commit {n}: {e:?}"),
+                Err(e) => Line::ImportFailed { commit: n, error: format!("{e:?}") }.print(),
             }
         }
     }
@@ -374,7 +363,7 @@ impl App {
     }
 
     fn summary(&self) {
-        println!(
+        Line::Info(format!(
             "SUMMARY main-surface frames {} ({} with an explicit-sync acquire point), other-surface buffers {}, \
              distinct buffers {}, syncobj protocol {}, {:.1} s",
             self.frames,
@@ -383,17 +372,19 @@ impl App {
             self.buffers.len(),
             if self.syncobj_state.is_some() { "on" } else { "off" },
             self.start.elapsed().as_secs_f64()
-        );
+        ))
+        .print();
         let mut w = self.fence_waits.clone();
         w.sort_by(|a, b| a.partial_cmp(b).unwrap());
         if !w.is_empty() {
-            println!(
+            Line::Info(format!(
                 "FENCE WAITS {} commits held for their acquire fence: median {:.2} ms, p95 {:.2} ms, max {:.2} ms",
                 w.len(),
                 w[w.len() / 2],
                 w[(w.len() * 95 / 100).min(w.len() - 1)],
                 w[w.len() - 1]
-            );
+            ))
+            .print();
         }
     }
 }
@@ -510,7 +501,7 @@ impl XdgShellHandler for App {
             s.decoration_mode = Some(DecorationMode::ServerSide);
         });
         self.output.enter(surface.wl_surface());
-        println!("TOPLEVEL surface {} at {:.0} ms", surface.wl_surface().id().protocol_id(), self.ms());
+        Line::Info(format!("TOPLEVEL surface {} at {:.0} ms", surface.wl_surface().id().protocol_id(), self.ms())).print();
         // a second window (e.g. a popup window) is not our recording target; keep the first
         if self.toplevel.is_none() {
             self.toplevel = Some(surface);
@@ -578,10 +569,10 @@ struct ClientState {
 }
 impl ClientData for ClientState {
     fn initialized(&self, id: ClientId) {
-        println!("CLIENT connected {id:?}");
+        Line::Info(format!("CLIENT connected {id:?}")).print();
     }
     fn disconnected(&self, id: ClientId, reason: DisconnectReason) {
-        println!("CLIENT disconnected {id:?} {reason:?}");
+        Line::Info(format!("CLIENT disconnected {id:?} {reason:?}")).print();
     }
 }
 
@@ -629,7 +620,7 @@ fn main() {
     let syncobj_state = if supports_syncobj_eventfd(&sync_dev) {
         Some(DrmSyncobjState::new::<App>(&dh, sync_dev))
     } else {
-        println!("NOTE syncobj eventfd unsupported on {}; explicit sync disabled", args.node.display());
+        Line::Info(format!("NOTE syncobj eventfd unsupported on {}; explicit sync disabled", args.node.display())).print();
         None
     };
 
@@ -688,7 +679,7 @@ fn main() {
 
     let (w, h) = app.args.video;
     let mut cap = capture::Capture::new(&mut app.renderer, w, h, app.args.video_fd, !app.args.no_scan).unwrap_or_else(|e| {
-        println!("FAILED {e}");
+        Line::Failed(e).print();
         std::process::exit(2)
     });
     cap.debug_drop = app.args.debug_drop;
@@ -729,7 +720,7 @@ fn main() {
                 cap.poll(&mut app.renderer);
                 let written = cap.written.load(std::sync::atomic::Ordering::Relaxed);
                 if written != last_written && last_report.elapsed() >= Duration::from_millis(250) {
-                    println!("PROGRESS {written} {}", cap.stats.accepted);
+                    Line::Progress { written, accepted: cap.stats.accepted }.print();
                     last_report = Instant::now();
                     last_written = written;
                 }
@@ -753,49 +744,47 @@ fn main() {
     }
     // commands from the recorder on stdin
     if app.args.control {
-        let (tx, rx) = channel::<String>();
+        let (tx, rx) = channel::<Result<Command, String>>();
         std::thread::spawn(move || {
             for line in std::io::stdin().lines() {
                 let Ok(line) = line else { break };
-                if tx.send(line).is_err() {
+                if tx.send(Command::parse(&line).ok_or(line)).is_err() {
                     break;
                 }
             }
-            let _ = tx.send("eof".into());
+            let _ = tx.send(Ok(Command::Quit)); // the end of stdin counts as quit
         });
         handle
             .insert_source(rx, |ev, _, app| {
-                let ChannelEvent::Msg(line) = ev else { return };
-                let w: Vec<&str> = line.split_whitespace().collect();
-                match w.as_slice() {
-                    ["range", a, b] => {
-                        if let (Ok(a), Ok(b), Some(cap)) = (a.parse(), b.parse(), app.capture.as_mut()) {
+                let ChannelEvent::Msg(cmd) = ev else { return };
+                match cmd {
+                    Ok(Command::Range(a, b)) => {
+                        if let Some(cap) = app.capture.as_mut() {
                             cap.set_range(a, b);
-                            println!("RANGE {a} {b}");
+                            Line::Range(a, b).print();
                         }
                     }
-                    // the page has drawn its last frame: give up on any still missing and finish the video now
-                    ["end"] => {
+                    Ok(Command::End) => {
                         app.finished.get_or_insert_with(|| "END".into());
                         app.signal.stop();
                     }
-                    ["quit"] | ["eof"] => {
+                    Ok(Command::Quit) => {
                         app.finished.get_or_insert_with(|| "QUIT".into());
                         app.signal.stop();
                     }
-                    _ => println!("UNKNOWN COMMAND {line}"),
+                    Err(line) => Line::UnknownCommand(line).print(),
                 }
             })
             .unwrap();
     }
 
-    println!(
-        "READY {} (node {}, {} dmabuf formats, syncobj {})",
-        app.args.socket,
-        app.args.node.display(),
-        n_formats,
-        if app.syncobj_state.is_some() { "on" } else { "off" }
-    );
+    Line::Ready {
+        socket: app.args.socket.clone(),
+        node: app.args.node.display().to_string(),
+        formats: n_formats,
+        syncobj: app.syncobj_state.is_some(),
+    }
+    .print();
     std::io::stdout().flush().ok();
 
     event_loop
@@ -821,8 +810,8 @@ fn main() {
         g.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let pct = |p: usize| if g.is_empty() { 0.0 } else { g[(g.len() * p / 100).min(g.len() - 1)] };
         let n = report.written.max(1) as f64;
-        println!(
-            "STATS written {} in {secs:.2} s ({:.1} fps), commits converted {}, without a frame number {}, repeats {}, \
+        Line::Stats(format!(
+            "written {} in {secs:.2} s ({:.1} fps), commits converted {}, without a frame number {}, repeats {}, \
              outside the range {}, slot waits {}; per frame: queue {:.3} ms, map+copy {:.3} ms, GPU latency median {:.2} ms \
              p95 {:.2} ms, blocked writing to the encoder {:.3} ms, flicker scan {:.3} ms; compositor CPU {:.2} ms per frame ({cpu:.2} s)",
             report.written,
@@ -839,18 +828,19 @@ fn main() {
             report.write_ms / n,
             report.scan_ms / n,
             1e3 * cpu / n
-        );
+        ))
+        .print();
         // the flicker scan of the frames as written: how many were looked at, and which positions are flagged
-        println!("SCAN {} {}", report.scanned, if report.flickers.is_empty() { "-".into() } else { ranges(&report.flickers) });
+        Line::Scan { scanned: report.scanned, flagged: report.flickers }.print();
         if !report.missing.is_empty() {
-            println!("MISSING {}", ranges(&report.missing));
+            Line::Missing(report.missing).print();
         }
         if let Some(e) = report.error.or_else(|| ended.strip_prefix("FAILED ").map(String::from)) {
-            println!("FAILED {e}");
+            Line::Failed(e).print();
         } else if complete {
-            println!("DONE {} frames", report.written);
+            Line::Done(report.written).print();
         } else {
-            println!("INCOMPLETE {ended}: {} frames written", report.written);
+            Line::Incomplete { why: ended.clone(), written: report.written }.print();
         }
         std::io::stdout().flush().ok();
         // The video is finished (ffmpeg has its end of input), but Chrome is still connected: keep its display alive
@@ -874,33 +864,20 @@ fn scan_luma(w: usize, h: usize) {
     let mut input = std::io::stdin().lock();
     let mut frame = vec![0u8; w * h];
     let mut scan = flicker::Scan::new(w, h);
-    let mut flagged = Vec::new();
+    let mut flagged: Vec<u32> = Vec::new();
     loop {
         match input.read_exact(&mut frame) {
             Ok(()) => flagged.extend(scan.push(&frame).map(|f| f as u32)),
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(e) => {
-                println!("FAILED reading the frames: {e}");
+                Line::Failed(format!("reading the frames: {e}")).print();
                 std::process::exit(1)
             }
         }
     }
-    println!("SCAN {} {}", scan.scanned(), if flagged.is_empty() { "-".into() } else { ranges(&flagged) });
+    Line::Scan { scanned: scan.scanned(), flagged }.print();
 }
 
-fn ranges(v: &[u32]) -> String {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < v.len() {
-        let mut j = i;
-        while j + 1 < v.len() && v[j + 1] == v[j] + 1 {
-            j += 1;
-        }
-        out.push(if i == j { format!("{}", v[i]) } else { format!("{}-{}", v[i], v[j]) });
-        i = j + 1;
-    }
-    out.join(",")
-}
 
 #[repr(C)]
 struct Timeval {

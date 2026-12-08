@@ -291,7 +291,10 @@ linear), so a fix has to decode sRGB itself or copy on the GPU into the sRGB tex
 
 ## For developers
 
-* `cargo test --release` in `compositor/` tests the flicker rule; it needs no GPU.
+* Tests without a GPU: `cargo test --release` in `compositor/` (the flicker rule, frame ordering and the protocol) and
+  `python3 -m unittest discover tests` (how recorder.py follows the compositor and the page, and the repair arithmetic).
+* recorder.py and the compositor talk through `compositor/src/protocol.rs`: the commands, every line it prints, and the
+  frame-number strip rec.js draws. `tests/protocol.txt` has an example of each, which both test suites check.
 * `recorder.py selftest` is the end-to-end test: `--fast`, `--glitch F` (a flicker to repair), `--api ud` (the
   update + draw form).
 * `FRAME_RECORDER_COMPOSITOR_ARGS="--debug-drop 100"` makes the compositor throw away frame 100, to test the

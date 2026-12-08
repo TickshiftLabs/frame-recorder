@@ -1,0 +1,22 @@
+# Examples of the conversation between recorder.py and fr-compositor (compositor/src/protocol.rs), checked from both
+# sides: by protocol.rs's tests (cargo test) and by tests/test_recorder.py.
+# "> " lines are commands recorder.py sends on the compositor's stdin; the other lines are one example of every kind
+# of line the compositor prints on stdout, in the order protocol.rs lists them. "# " lines are comments.
+> range 0 180
+> end
+> quit
+READY fr-comp-4242 (node /dev/dri/renderD128, 31 dmabuf formats, syncobj on)
+READY frame-recorder-77 (node /dev/dri/renderD129, 12 dmabuf formats, syncobj off)
+RANGE 0 180
+PROGRESS 60 61
+IMPORT FAILED commit 7: unsupported format
+UNKNOWN COMMAND rnage 0 180
+STATS written 180 in 1.02 s (176.5 fps), commits converted 181
+SCAN 180 3-5,9
+SCAN 180 -
+MISSING 100,140-142
+DONE 180 frames
+INCOMPLETE END: 120 frames written
+FAILED picture 1281x721: width must be a multiple of 4 and >= 320, height even
+BUFFER #5 dmabuf 1920x1088 DrmFourcc(AB24) modifier 0x300000000606014 planes 1 on main surface 19
+FIRST FRAME at 400 ms (dmabuf 1920x1088 DrmFourcc(AB24) modifier 0x300000000606014 planes 1, explicit sync: true)

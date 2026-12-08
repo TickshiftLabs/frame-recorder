@@ -1,9 +1,8 @@
 //! The recording path: every frame Chrome commits is converted to NV12 on the GPU, its frame number is read from the
 //! strip rec.js draws below the picture, and a writer thread hands the frames to ffmpeg strictly in frame order.
 //!
-//! The strip (the contract with rec.js, present mode): the window is W x (H + 8); rows H..H+8 hold 40 blocks of 8 x 8 px,
-//! white = 1, most significant bit first: the 20-bit frame index, then its bitwise complement. A frame whose two halves
-//! don't match (e.g. Chrome's frames before recording starts) carries no frame number and is ignored.
+//! The strip (protocol.rs) is read from the centre pixel of each of its blocks; a frame without a valid number (e.g.
+//! Chrome's frames before recording starts) is ignored.
 //!
 //! Per frame, on the GPU, into one RGBA8 texture of W/4 x (H * 3/2 + 1) texels, read back with a single glReadPixels:
 //!   rows 0 .. H          luma, 4 bytes per texel        (same maths as rec.js FS_NV12: BT.709, limited range)
@@ -12,8 +11,10 @@
 //! so the first W * H * 3/2 bytes are exactly an NV12 frame. Readback goes through a ring of pixel buffer objects with
 //! fences, so the GPU work of several frames overlaps; Chrome's buffer is held (not released) until its fence signals.
 
+use crate::order::{Order, Put};
+use crate::protocol::{decode_strip, STRIP_BITS, STRIP_BLOCK, STRIP_ROWS};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     fs::File,
     io::Write,
     os::fd::{FromRawFd, RawFd},
@@ -30,8 +31,6 @@ use smithay::backend::renderer::{
     utils::Buffer,
 };
 
-pub const STRIP_ROWS: i32 = 8;
-const STRIP_BITS: i32 = 40;
 const SLOTS: usize = 4;
 /// how far frames may run ahead of a missing one before it is given up on (filled with its predecessor)
 const REORDER_LIMIT: usize = 90;
@@ -42,7 +41,7 @@ void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Positio
 const FS: &str = "#version 300 es
 precision highp float;
 precision highp int;
-uniform sampler2D img; uniform int plane; uniform int H; uniform int stripRow; uniform int stripBits;
+uniform sampler2D img; uniform int plane; uniform int H; uniform int stripRow; uniform int stripBits; uniform int stripBlock;
 out vec4 o;
 const vec3 KY = vec3(.2126, .7152, .0722), KU = vec3(-.114572, -.385428, .5), KV = vec3(.5, -.454153, -.045847);
 float luma(ivec2 q) { return (16. + 219. * dot(texelFetch(img, q, 0).rgb, KY)) / 255.; }
@@ -58,7 +57,7 @@ void main() {
     }
     o = r; return;
   }
-  o = p.x < stripBits ? texelFetch(img, ivec2(p.x * 8 + 4, stripRow), 0) : vec4(0.);
+  o = p.x < stripBits ? texelFetch(img, ivec2(p.x * stripBlock + stripBlock / 2, stripRow), 0) : vec4(0.);
 }
 ";
 
@@ -151,7 +150,7 @@ fn uniform(gl: &ffi::Gles2, prog: ffi::types::GLuint, name: &str) -> i32 {
 impl Capture {
     /// `w` x `h` is the picture; the window is `h + STRIP_ROWS` tall. `fd` receives NV12 frames in order.
     pub fn new(renderer: &mut GlesRenderer, w: i32, h: i32, fd: RawFd, scan: bool) -> Result<Capture, String> {
-        if w % 4 != 0 || h % 2 != 0 || w < 8 * STRIP_BITS {
+        if w % 4 != 0 || h % 2 != 0 || w < STRIP_BLOCK * STRIP_BITS {
             return Err(format!("picture {w}x{h}: width must be a multiple of 4 and >= 320, height even"));
         }
         let rows = h * 3 / 2 + 1;
@@ -174,6 +173,7 @@ impl Capture {
                 gl.Uniform1i(uniform(gl, prog, "H"), h);
                 gl.Uniform1i(uniform(gl, prog, "stripRow"), h + STRIP_ROWS / 2);
                 gl.Uniform1i(uniform(gl, prog, "stripBits"), STRIP_BITS);
+                gl.Uniform1i(uniform(gl, prog, "stripBlock"), STRIP_BLOCK);
                 let u_plane = uniform(gl, prog, "plane");
                 gl.UseProgram(0);
 
@@ -335,7 +335,7 @@ impl Capture {
                 let p = gl.MapBufferRange(ffi::PIXEL_PACK_BUFFER, 0, bytes as isize, ffi::MAP_READ_BIT) as *const u8;
                 if !p.is_null() {
                     let data = std::slice::from_raw_parts(p, bytes);
-                    match decode(&data[frame_bytes..]) {
+                    match decode_strip(&data[frame_bytes..]) {
                         None => stats.no_code += 1,
                         Some(n) if !seen.insert(n) => stats.repeats += 1,
                         Some(n) if Some(n) == drop_frame => {}
@@ -382,19 +382,7 @@ impl Capture {
     }
 }
 
-/// The frame number in the strip row (40 RGBA texels), if the index and its complement agree.
-fn decode(row: &[u8]) -> Option<u32> {
-    let mut v: u64 = 0;
-    for b in 0..STRIP_BITS as usize {
-        v = (v << 1) | (row[b * 4] > 127) as u64;
-    }
-    let (n, c) = ((v >> 20) as u32, (v & 0xFFFFF) as u32);
-    (n ^ c == 0xFFFFF).then_some(n)
-}
-
-/// The writer thread: frames in, NV12 out strictly by index. A frame still missing once REORDER_LIMIT later frames
-/// have arrived (or at the end) is filled with its predecessor and reported, so the recording keeps its length and
-/// timing and the recorder can re-record just those frames.
+/// The writer thread: frames in, NV12 out strictly by frame number (the rules are in order.rs).
 fn write_frames(
     mut out: File,
     w: usize,
@@ -407,9 +395,7 @@ fn write_frames(
     failed: Arc<Mutex<Option<String>>>,
 ) -> WriterReport {
     let mut r = WriterReport::default();
-    let mut range: Option<(u32, u32)> = None;
-    let mut next = 0u32;
-    let mut buf: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let mut order = Order::new(REORDER_LIMIT);
     let mut last: Option<Vec<u8>> = None;
     let mut write_time = Duration::ZERO;
     let mut scan = crate::flicker::Scan::new(w, h); // on the frames as they are written, so the video needn't be decoded for it
@@ -437,73 +423,36 @@ fn write_frames(
         let msg = rx.recv().unwrap_or(Msg::Finish);
         let finishing = matches!(msg, Msg::Finish);
         match msg {
-            Msg::Range(a, b) => {
-                range = Some((a, b));
-                next = a;
-                let early: Vec<u32> = buf.keys().copied().filter(|&k| k < a || k >= b).collect();
-                r.outside += early.len() as u64;
-                for k in early {
-                    if let Some(v) = buf.remove(&k) {
-                        let _ = pool.send(v);
-                    }
-                }
-            }
-            Msg::Frame(n, v) => match range {
-                Some((a, b)) if n < a || n >= b || n < next => {
-                    r.outside += 1;
-                    let _ = pool.send(v);
-                }
-                _ => {
-                    buf.insert(n, v);
-                }
-            },
+            Msg::Range(a, b) => order.range(a, b),
+            Msg::Frame(n, v) => order.frame(n, v),
             Msg::Finish => {}
         }
-        let Some((_, end)) = range else {
-            if finishing {
+        for v in order.spare.drain(..) {
+            let _ = pool.send(v);
+        }
+        while let Some(p) = order.pop(finishing) {
+            let ok = match &p {
+                Put::Frame(v) | Put::Early(v) => put(v, &mut r),
+                Put::Repeat => put(last.as_ref().expect("a previous frame"), &mut r),
+            };
+            if !ok {
                 break;
             }
-            continue;
-        };
-        loop {
-            if next >= end {
-                break;
-            }
-            if let Some(v) = buf.remove(&next) {
-                if !put(&v, &mut r) {
-                    return r;
-                }
+            if let Put::Frame(v) = p {
                 if let Some(old) = last.replace(v) {
                     let _ = pool.send(old);
                 }
-                next += 1;
-            } else if (finishing || buf.len() > REORDER_LIMIT) && last.is_some() {
-                // give up on `next`: repeat the previous frame in its place
-                r.missing.push(next);
-                let v = last.as_ref().unwrap().clone();
-                if !put(&v, &mut r) {
-                    return r;
-                }
-                next += 1;
-            } else if finishing && last.is_none() && !buf.is_empty() {
-                // the very first frames are missing: take the earliest frame we have
-                r.missing.push(next);
-                let v = buf.values().next().unwrap().clone();
-                if !put(&v, &mut r) {
-                    return r;
-                }
-                next += 1;
-            } else {
-                break;
             }
         }
-        if next >= end {
+        if order.complete() && r.error.is_none() {
             complete.store(true, Ordering::Relaxed);
         }
-        if finishing {
+        if finishing || r.error.is_some() {
             break;
         }
     }
+    r.missing = std::mem::take(&mut order.missing);
+    r.outside = order.outside;
     r.write_ms = write_time.as_secs_f64() * 1e3;
     r
 }
